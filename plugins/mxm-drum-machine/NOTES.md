@@ -795,8 +795,9 @@ as they read until 2026-10-07:
 ### Layout, cards and the app bar
 
 The editor implements [`../../docs/briefs/mxm-drum-machine.md`](../../docs/briefs/mxm-drum-machine.md):
-the collection app bar, dynamic card paging, two eight-row slot cards, one combined card with three
-stacked kit-wide LFO rows, and selected-slot Model, Excitation, Body, Envelopes/Tone and Output cards.
+the collection app bar, dynamic card paging, the Kit card (§ [The Kit card](#the-kit-card-2026-11-28)),
+one combined card with three stacked kit-wide LFO rows, and selected-slot Excitation, Body,
+Envelopes/Tone and Output cards.
 Each LFO row is the same compact sentence: Rate knob, adjacent Sync button, then Shape — its six
 shapes **drawn**, two rows of three, not named in a menu (design system §7.3, the owner's rule of
 2026-09-23 that every plugin draws its waveforms); Sync changes
@@ -826,11 +827,8 @@ per-slot exception stays in the selector above. A stored mode was rejected becau
 would change the frozen selectors' range. It lives in this card rather than the app bar because
 design system §3.1 keeps rare actions out of the bar. The whole kit's Master is not a slot control: it is an inline slider in the app bar beside
 the output meter (design system §3.1), drawn through `mxm_ui::navigation::bar_card` so the keyboard
-cursor reaches it. Slot rows sit at the
-pointer floor (`MIN_TARGET`) with activity painted as a two-point inset inside the model button;
-they keep the immutable two-digit ordinal outside the compact model button and do not display the
-MIDI note number. It is an
-original software interface; no pads, step-key row, source panel layout, product colours or hardware
+cursor reaches it. A slot's cell does not display its MIDI note
+number; its name box's hover does. It is an original software interface; no pads, step-key row, source panel layout, product colours or hardware
 typography.
 
 ### Labels and help text
@@ -853,15 +851,17 @@ in this document and the brief, never in editor copy.
 
 ### Selection, telemetry and the sound trace
 
-Selection of the slot being edited is transient editor state, not a parameter. Clicking a slot does
-not audition it. The selected slot is clear across its whole row without shouting: selection fill,
-a two-point accent outline and a narrow leading accent rail; the model text keeps the same weight.
-Selected and unselected frames reserve identical stroke and margin geometry, so selection never
-resizes or shifts the model/M/S controls. Clicking `S` also selects its slot. All durable edits are
+Selection of the slot being edited is transient editor state, not a parameter. Clicking a slot's
+name does not audition it; its waveform's click does. The selected slot is clear across its whole
+cell without shouting: selection fill and a two-point accent outline painted inward; the controls
+stand where they stood, placed from the cell's edges alone. Clicking `S`, or choosing a model, also
+selects its slot. All durable edits are
 bracketed host parameter gestures through one binding module.
-DSP-to-editor slot activity and output peak use atomics and may drop frames. The Model card's sound
-trace is not telemetry and never runs on the audio thread: the UI renders two seconds from the actual
-selected DSP model and current shaping controls and caches it by a 1/64-step signature. Of its 96 peak
+DSP-to-editor slot activity and output peak use atomics and may drop frames. A cell's sound trace is
+not telemetry and never runs on the audio thread: the UI renders two seconds from the slot's actual
+DSP model and current shaping controls and caches it by a 1/64-step signature, off the editor frame,
+two slots at a time: a preset changes all sixteen sounds, and sixteen two-second renders on the frame
+stalled it (the review of 2026-11-28). Of its 96 peak
 bins, 64 show the first 80 ms linearly so Tune, pitch contour, Tone and source texture remain visible;
 32 compress the remaining tail quadratically so Decay remains visible. Do not replace it with generic
 decorative curves or a tail view that hides parameter edits.
@@ -871,23 +871,21 @@ decorative curves or a tail view that hides parameter edits.
 **Every card body is a `mxm_ui::tree`** (`editor::card`), built each frame from the parameters and
 the selected slot, measured for its floor and height and drawn leaf by leaf through the bindings
 (`editor::paint`, `paging::editor::show`). **Floors are computed**, never typed: `page_items`
-takes each from its card's tree, so a floor follows the selected slot's model — the Model
-selector's widest option, *Noise* or *Snappy* — and every knob's routes at their widest row. **The
-model's description is the Model selector's hover text, not a line on the card** (the owner,
+takes each from its card's tree, so a floor follows the selected slot's model — *Noise* or
+*Snappy* — and every knob's routes at their widest row. **The model's description is the model
+selector's hover text, not a line on the card** (the owner,
 2026-09-27: no help text on the panel, and hover text written for the player), in the sound's words
 — *A bright open hi-hat with a long ring* — never the circuit's. Each card is exactly as wide as its floor: its ceiling is its floor
-(`plans/plan-editor-standard.md` A1). **The one declared number is the model button's own minimum,
-`SLOT_MODEL_MIN`**: the button truncates, and the owner's judgement of how wide a slot's name must be
-to read (2026-09-18, 290 points of card) is held since R2 on the control it protects rather than as
-a card minimum (A2). What the editor states for what it draws itself: a slot row is `MIN_TARGET`
-tall and at its narrowest its frame's margins, the number's `SLOT_NUMBER_WIDTH`, the model button at
-`SLOT_MODEL_MIN`, Mute and Solo and the row's spacing (`slot_row_min_width`). **Painted names:** the
+(`plans/plan-editor-standard.md` A1). **The one declared number is the waveform's band,
+`mxm_drum_shell::kit::TRACE_BAND`**. What the editor states for what it draws itself: a Kit cell is two
+`MIN_TARGET` rows and that band tall, and at its narrowest its top row — the name box, Mute and Solo
+and their gaps (`mxm_drum_shell::kit::cell_width`); the model's caption takes what that leaves, cut with "…" past it
+(§ The Kit card). **Painted names:** the
 LFO knobs read *Rate 1*–*3* (the card says *LFOs*), and the Tune knob's routes read *Tune*, as its
 knob does — and since 2026-10-07's second step every route row reads its knob's name: Level, not
 the standard's *Amplitude*; a snare's *Snappy*, not *Noise* (`Axis::name`). *Before*, the others
 read the DSP's target names — Level's *Amplitude* — (`Axis::routed_name`, `panel_name` until
-2026-10-07). The controls' names are sentence case (*Pitch drop*, *Pitch decay*, *Snappy decay*); the mechanism display is `MECHANISM_HEIGHT` tall and fills
-the Model card; every knob stands in the collection's knob row or column
+2026-10-07). The controls' names are sentence case (*Pitch drop*, *Pitch decay*, *Snappy decay*); every knob stands in the collection's knob row or column
 (`mxm_ui::control::knob_column`), the LFO rate's widest reading the longest of its hertz reading and
 every musical division.
 
@@ -897,12 +895,14 @@ The collection preset browser, generated Init, user saves, banks and favourites 
 factory audition presets each contain models from exactly one source machine. Their names carry a
 recognisable numeric source token (`Bridge 808`, `Reset 909`, and peers) by owner request while
 omitting manufacturer names and full model designations; `README.md` carries the exact reference
-mapping. The Model selector uses those same family labels in the same order, as visually bold
-non-selectable headings. Off is not offered: each slot row carries compact square `M` and `S`
+mapping. The model selector uses those same family labels in the same order, as visually bold
+non-selectable headings. Off is not offered: each Kit cell carries compact square `M` and `S`
 buttons for the permanent Mute and Solo parameters, with full names retained in tooltips and the
 accessibility tree. Clicking `S` also selects that slot, because isolating a voice normally precedes
-editing it; `M` changes only Mute. Model IDs and model option order remain unchanged. The model search survives closing and
-reopening the menu until its explicit cross-shaped clear action is used. Every preset uses this fixed
+editing it; `M` changes only Mute. Model IDs and model option order remain unchanged. The model
+search is one for the sixteen cells' selectors (`selector_sublabel_cut`'s shared search), so
+several slots are assigned from one query, and it survives closing and reopening a menu until its
+explicit cross-shaped clear action is used. Every preset uses this fixed
 role map:
 slots 1–5 Kick/Snare/low/mid/high drum; 6–8 second low/mid/high pitched percussion; 9 Rim; 10
 Clap/brush; 11/12 closed/open hat; 13 Cymbal/crash; 14 Cowbell; 15 Clave; 16 auxiliary percussion.
@@ -1443,8 +1443,8 @@ height drawn, nothing outside its leaf — over this editor's structural states:
 four routes in use at full negative depth on Tune, Body, Decay and Level (every route revealed, until
 2026-10-07), all four on Tune, Resample on, every LFO synced, the last slot selected, one model
 per distinct set of a shaping card's knobs and names (one per noise label until 2026-10-07's
-second step), routes left on controls the model does not show, a legacy Off and an unavailable id — the slot cards
-at their content floor, so a slot row's stated width is held to what it paints. Tests take
+second step), routes left on controls the model does not show, a legacy Off and an unavailable id — the Kit card
+at its content floor too, so a cell's stated width is held to what it paints. Tests take
 floors from `test_items`/`items_in`, which run `page_items` in a scratch editor context. Review
 pictures of every page, light and dark:
 `MXM_PICTURES=after cargo test -p mxm-drum-machine --lib tree_pictures -- --ignored`, written to
@@ -1487,6 +1487,39 @@ Windows' bits (the owner, 2026-10-06); CI builds and tests Windows, macOS and Li
 tags or when started by hand, and Linux is checked in WSL before a push (root `AGENTS.md`,
 *Verification*).
 
+## The Kit card (2026-11-28)
+
+The owner, of the two eight-row slot cards beside the picture of the kit drawn in the room the cards
+left: *"I want this to look like this but still keep the functionality. And the model selector
+should be integrated into it too and this [the Model card] should be dropped"*, then *"Put the
+buttons and selector inside the waveform drawing."* So the slots became one card, a grid of sixteen
+cells, each the slot's waveform with its name box, Mute, Solo and model selector drawn inside it,
+and the Model card went: its selector is in every cell, its trace is every cell's waveform.
+
+- **The grid is even** (`tree::Node::Grid`'s `even`): sixteen cells never make lines of three.
+- **4 × 4 at every width** (the owner, of cells sized to the longest model name, a card twice the
+  others' width and as tall as the window at the opening size, 2 × 8: *"they are too large. That
+  card should not be so much larger that the rest. It should be about the same size as it was
+  before and as the 4x4 example you made"*). Two slot cards were 290 pt each; the 4 × 4 is
+  637.75 pt, its cells as wide as their top row, name box, Mute and Solo. A floor that let the
+  card go 2 × 8 in a narrow window could not give it 4 × 4 at the opening size either: the five
+  other cards leave it 545 pt there, and four cells need 576 of card body. So the floor is the
+  4 × 4, and the minimum window rose from 444 to 670 to hold it; at the opening size the Output
+  card takes a second row.
+- **The model is the waveform's caption, cut with "…" at the cell's edge** (the caption style of
+  `selector_sublabel`), as the owner's compaction of 2026-09-18 accepted the longest model names
+  ending in an ellipsis to keep the kit compact. Uncut, the longest — *Four-hundred-millisecond cymbal* —
+  made every cell 240 pt. In the caption style Init's sixteen read whole and nine of the 94 are
+  cut; the whole name is in the hover and the accessible name.
+- **The trace's band is 20 pt** between the two rows of controls, and each control's plate is no
+  larger than its words, so the waveform shows round them across the whole cell.
+- The waveform's click strikes (§ Hearing a slot): the model's name is a selector, its click
+  opening the list.
+- **The cell is mxm-kit's** (`mxm_drum_shell::kit`), shared with mxm-model-drums when the owner
+  asked for "that same layout for the other drum machines": the two cells differed only in how a
+  slot is struck for its trace, the signature, the selector's list and the Mute hover, which the
+  plugin passes.
+
 ## Hearing a slot from the editor (2026-10-26)
 
 The owner: "When I click the model name with the mouse, the drum should play", "It is just meant as
@@ -1494,7 +1527,7 @@ an easy way to test the sound when editing", and for both drum plugins. Asked fo
 its own was offered on Z, the one key free in the language's block; the owner: "No. I dont want to
 use a whole key for such a small job. use enter", since "enter also has a subtext of 'end of line'
 like in now we cant navigate or edit so end/finish this", "and it is easy to hit with your fingers
-on the keys". So it is OPEN, on the model name only: on a knob OPEN still types the value. A test
+on the keys". So it is OPEN, on the slot's waveform alone: on a knob OPEN still types the value. A test
 hit is 100 of 127, a DAW's usual note, so it plays the strength a hit is mostly played at rather
 than the hardest.
 

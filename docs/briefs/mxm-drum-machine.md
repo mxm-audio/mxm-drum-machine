@@ -136,19 +136,16 @@ where a complete kit can be read and a slot selected. The app bar carries preset
 output meter (design system §3.1). Host or
 MXM Player supplies note input and sequencing.
 
-The two Slots cards are overview/selectors, not fake pads and not a copied step-key row. Each fits
-eight rows at the pointer floor (`MIN_TARGET`), with no separate activity-bar row or decorative vertical
-padding. The activity meter is a two-point inset at the bottom of the model button, where the row's
-selection border cannot cover it. The immutable two-digit slot number sits outside the model button;
-MIDI note
-numbers are not shown. Each row also shows the current public model label, selected state, bounded
-activity and compact square `M`/`S` buttons for Mute/Solo. Their full names remain in tooltips and
-accessibility. Clicking the model button, or OPEN on it, selects what the Generator/Tone cards edit
-and strikes the slot at velocity 100 of 127, to hear it while editing (the owner, 2026-10-26).
-Clicking `S` also selects that slot. Selection must be unmistakable across the
-whole row—selection fill, a moderate accent outline and a narrow leading rail—not only the shared
-button's slight selected-state shift. Text weight and all frame geometry stay constant, so selection
-never moves or resizes the controls. Mute and Solo act after the circuit, preserving tails and shared-machine state;
+The **Kit card** is the overview and the selectors (the owner, 2026-11-28), not fake pads and not
+a copied step-key row: a grid of sixteen cells, 4 × 4 at every width, about the size of two
+eight-row slot cards. Each cell is its slot's sound drawn as a waveform — rendered from the
+actual model, never a decorative curve — with the slot's name, compact square `M`/`S` buttons for
+Mute/Solo and its model selector drawn inside it; the cell's fill flashes with its activity. MIDI
+note numbers are not shown. Full names remain in tooltips and accessibility. Clicking the waveform,
+or OPEN on it, selects what the Generator/Tone cards edit and strikes the slot at velocity 100 of
+127, to hear it while editing (the owner, 2026-10-26). Clicking `S`, or choosing a model, also
+selects that slot. Selection must be unmistakable across the whole cell — selection fill and a
+moderate accent outline — and never moves or resizes the controls. Mute and Solo act after the circuit, preserving tails and shared-machine state;
 Mute wins over Solo, and any active Solo silences all unmuted non-soloed slots.
 
 ## 5. Advanced controls and disclosure
@@ -161,12 +158,12 @@ value stays, unread. A route still aimed at one is drawn, marked unused, and nev
 fixed selected-slot axis cards show all eleven canonical shaping axes, reducing unavailable ones in
 emphasis and stating why.")*
 
-The only permitted disclosure is **Model notes**, inside the Model card: concise, musician-facing
+The only permitted disclosure is **Model notes**, the model selector's hover text: concise, musician-facing
 sound mechanism, pitch behaviour and audible shared interactions. Evidence status, parameter
 identity, compatibility guarantees and implementation terminology belong in project documentation,
 not editor help. The editor is measured with Model notes open. There is no setup drawer, utility
-macro layer, model editor or randomizer; the one audition is the slot's model button (§ the slot
-rows).
+macro layer, model editor or randomizer; the one audition is the slot's waveform (§ the Kit
+card).
 
 Routing is parameter-local and slot-local. Each continuous control's owning card places its route
 rows directly below the control group — the rows of the slot's four route slots aimed at that
@@ -181,9 +178,9 @@ Cards retain stable identities; pages derive from available space.
 
 | Category | Stable cards / responsibility |
 |---|---|
-| Performance | `slots-01-08` and `slots-09-16`, each with eight compact rows. |
+| Performance | `kit`: the sixteen slots' cells, each with its slot's model selector. |
 | Modulators | One `lfos` card containing three stacked kit-wide LFO rows. Each row has Rate, one adjacent on/off Sync button (the collection's quarter note) and Shape; Sync makes Rate itself snap to musical divisions, never reveals a separate Division control. |
-| Generators | `model` for the selected slot's grouped searchable selector and Model notes; `excitation` for Controls 1, 4 and 5 (Tune, Attack, Soft hits) plus their local route stacks; `body` for Controls 8, 9 and 11 (Body, Noise/Snappy, Character) plus their local route stacks — each as the selected model shows and names it. |
+| Generators | `excitation` for Controls 1, 4 and 5 (Tune, Attack, Soft hits) plus their local route stacks; `body` for Controls 8, 9 and 11 (Body, Noise/Snappy, Character) plus their local route stacks — each as the selected model shows and names it. |
 | Tone | `envelopes-tone` for Controls 2, 3, 10, 6 and 7 (Decay, Tone, Noise decay, Pitch drop, Pitch decay), as the model shows them, plus their local route stacks; then `output`, the last card: the selected slot's Level and Pan with their local route stacks, followed by Output, Choke Group and MIDI channel. It is the slot's output stage, not a mix, so it ends the signal chain (owner, 2026-09-18). Directly under the slot's Output sits the one kit-wide **All slots** row, `L+R` or `Own outputs`, which writes all sixteen Output settings at once and lights neither cell when they form neither pattern (plan revision 42). It is here, beside the selector it generalises, because output routing is a rare action that design system §3.1 keeps out of the app bar. The whole kit's Master stays in the app bar, never beside one slot's controls. |
 
 Category order is the collection order. Inside the signal path: slot/trigger context, modulation
@@ -237,8 +234,8 @@ per-oscillator GUI object or audio-thread lock/allocation is permitted.
 
 The opening size is not fixed by this brief; implementation derives and hugs it with Model notes
 open under the 1920 × 1080 physical budget. Planned card floors are measured from the real controls,
-including the longest public model label and every route revealed. The two eight-slot cards are a
-preferred group, never a minimum-width demand; a narrow editor may show one card per row/page.
+with every route revealed. The Kit card is 4 × 4 at its
+floor, its model names a caption cut with "…" at a cell's edge, so it sets the minimum width.
 
 The minimum holds one widest card plus gutters, and it is **measured**: the widest card's computed
 floor and the workspace's gutter on each side must fit the editor's `MINIMUM`, held by

@@ -20,7 +20,7 @@ CLAP/parameter identity, parameter smoothing, host event translation, telemetry 
 DSP and model behavior belong to [`../../crates/mxm-drum-machine-dsp/AGENTS.md`](../../crates/mxm-drum-machine-dsp/AGENTS.md).
 **What it shares with mxm-model-drums is mxm-kit's `mxm-drum-shell`** (2026-10-26): the slot names'
 rules and the host's note names, Resample's capture thread, bank and state machine, the pack's
-writer, the signals, and the editor's Resample, Export and name box. Here are what only this machine
+writer, the signals, and the editor's Resample, Export, name box and Kit card cell. Here are what only this machine
 knows: its slots as the names read them (`slot_names.rs`, `DrumSlots`), its capture
 (`capture.rs`, `Capturer`) and its one-shots (`pack.rs`, `OneShots`); the rules below hold for both.
 
@@ -72,17 +72,17 @@ knows: its slots as the names read them (`slot_names.rs`, `DrumSlots`), its capt
 - **The host is told** through the nice-plug fork's note-name capability (`slot_names::HostNames`):
   each Kit slot whose model plays, on its key (`FIRST_KEY` + slot) and note port 0, on channel -1
   while no slot claims a channel and otherwise on each unclaimed one. A chromatic slot names nothing.
-- **The name box** is first in the slot row, in place of the number, about eight letters wide
+- **The name box** stands at the top left of its slot's cell on the Kit card, about eight letters wide
   (`mxm_drum_shell::editor::name_width`, measured from the font) and cut beyond; a slot with nothing to call it shows
   its number. It is a cursor stop (`SLOT_NAME_KEYS`): double-click or OPEN types, Enter keeps,
   Escape (BACK) cancels, and the hover says the whole name, the slot and its note or channel.
-- **A click on a slot's model name, or OPEN with the cursor on it, selects the slot and strikes
+- **A click on a slot's waveform, or OPEN with the cursor on it, selects the slot and strikes
   it**, to hear it while editing (the owner, 2026-10-26; Enter rather than a key of its own, [NOTES.md
   § Hearing a slot](NOTES.md#hearing-a-slot-from-the-editor-2026-10-26)): at `AUDITION_VELOCITY`,
   through `Signals::request_audition`, which `process` strikes at its next buffer's first sample
   as a hit on that slot (a buffer of no frames leaves it for the next; `reset` drops it); the editor's GUI task wakes a host that let the plugin sleep (nice-plug's
-  process wake). The names are cursor stops (`SLOT_MODEL_KEYS`), as the name boxes are. Held by
-  `a_click_or_open_on_a_model_name_selects_and_strikes_its_slot` and
+  process wake). The waveforms are cursor stops (`SLOT_WAVE_KEYS`), as the name boxes are. Held by
+  `a_click_or_open_on_a_slots_waveform_selects_and_strikes_it` and
   `a_slot_asked_to_be_heard_is_struck_at_the_next_buffer`.
 
 ## Drums ([NOTES.md § Implemented drums](NOTES.md#implemented-drums-deliberate-behavior))
@@ -164,11 +164,30 @@ knows: its slots as the names read them (`slot_names.rs`, `DrumSlots`), its capt
   rows read their knob's name (Level, not *Amplitude*). An Off or unavailable id keeps the eleven
   general controls, disabled. **No engineering prose in editor copy**; the model's description is
   the selector's hover text, in the sound's words.
-- Selection is transient editor state and never moves a control; the model name's click strikes
-  the slot (*Slot names*, above). Durable edits are bracketed gestures through one binding module.
-- The Model card's sound trace renders off the audio thread from the actual DSP model; never a
-  decorative curve. Every card body is a `mxm_ui::tree` with computed floors; the one declared
-  number is `SLOT_MODEL_MIN`.
+- **The Kit card is the slots** (the owner, 2026-11-28; [NOTES.md § The Kit card](NOTES.md#the-kit-card-2026-11-28)):
+  an even `tree` grid of sixteen cells, **4 × 4 at every width**, its floor and ceiling alike
+  (`mxm_drum_shell::kit::column`); it decides `MINIMUM`. Each cell is mxm-kit's
+  `mxm_drum_shell::kit`, which mxm-model-drums draws too: its slot's waveform with the name box,
+  Mute, Solo and **the slot's model selector inside it**, each on a plate of the cell's fill no
+  larger than its words; the fill flashes with the slot's peak and the selected slot is outlined.
+  What is this machine's is `editor/kit.rs`: the strike its trace renders, the signature, and the
+  selector's list grouped by machine. There is no Model card. A cell is as wide as its top row
+  (`cell_width`); the model is a caption under the waveform (`selector_sublabel_cut`), **a name
+  longer than the cell ending in "…"**, the whole name in its hover and accessible name, and
+  Init's sixteen read whole (`inits_model_names_read_whole_in_their_cells`); its controls stand
+  from its edges (the shell's `a_cell_holds_its_controls_whole_and_apart_at_its_narrowest`,
+  `every_slots_mute_and_solo_line_up`).
+- Selection is transient editor state and never moves a control; a model chosen or Solo selects
+  its slot, the waveform's click strikes it (*Slot names*, above). Durable edits are bracketed
+  gestures through one binding module.
+- The waveforms render in the editor, never on the audio thread and never on the editor's frame
+  (`mxm_ui::offthread`, two at a time), from the actual DSP model, cached per slot by their sound's
+  signature; never a decorative curve.
+  Every card body is a `mxm_ui::tree` with computed floors; the one declared number is the
+  shell's `kit::TRACE_BAND`.
+- **The room the cards leave holds a faint grid and a made-up circuit, nothing else** (mxm-ui's
+  `paging::sheets`, `show_with_sheets`; the owner, 2026-11-29: *"Remove the diagrams, keep the
+  blueprint grids"*, and *"fake electronic circuits ... As faint as the grid"*).
 - An original interface: no pads, step-key row, hardware layout, product colours or typography.
 
 ## Presets ([NOTES.md § Presets](NOTES.md#presets-and-the-audition-kits), [§ creative kits](NOTES.md#the-fifty-creative-kits))

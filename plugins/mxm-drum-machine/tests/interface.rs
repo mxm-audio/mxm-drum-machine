@@ -36,9 +36,12 @@ fn collect_placed(shape: &egui::Shape, out: &mut Vec<(String, egui::Pos2)>) {
     }
 }
 
-fn collect_text(shape: &egui::Shape, words: &mut Vec<String>) {
+fn collect_text(shape: &egui::Shape, words: &mut Vec<(String, egui::Rect)>) {
     match shape {
-        egui::Shape::Text(text) => words.push(text.galley.text().to_owned()),
+        egui::Shape::Text(text) => words.push((
+            text.galley.text().to_owned(),
+            text.galley.rect.translate(text.pos.to_vec2()),
+        )),
         egui::Shape::Vec(shapes) => {
             for shape in shapes {
                 collect_text(shape, words);
@@ -48,7 +51,11 @@ fn collect_text(shape: &egui::Shape, words: &mut Vec<String>) {
     }
 }
 
-fn paint_every_card() -> HashSet<String> {
+/// The Output card's key: the last card.
+const OUTPUT: mxm_ui::paging::Key = mxm_ui::paging::Key(5);
+
+/// Every word painted on some page, and those painted inside the Output card.
+fn paint_every_card() -> (HashSet<String>, HashSet<String>) {
     let ctx = egui::Context::default();
     mxm_ui::theme::apply(&ctx);
     mxm_ui::typography::apply(&ctx);
@@ -75,6 +82,7 @@ fn paint_every_card() -> HashSet<String> {
     };
 
     let mut words = HashSet::new();
+    let mut in_output = HashSet::new();
     for item in page_items_for(&params) {
         mxm_ui::paging::editor::request_card(&ctx, item.key);
         for pass in 0..4 {
@@ -95,31 +103,39 @@ fn paint_every_card() -> HashSet<String> {
                 );
             });
             if pass == 3 {
+                let report = mxm_ui::paging::editor::report(&ctx).expect("a page");
+                let mut painted = Vec::new();
                 for clipped in &output.shapes {
-                    let mut frame_words = Vec::new();
-                    collect_text(&clipped.shape, &mut frame_words);
-                    words.extend(frame_words);
+                    collect_text(&clipped.shape, &mut painted);
+                }
+                for (word, rect) in painted {
+                    if report
+                        .visible
+                        .iter()
+                        .any(|(key, card)| *key == OUTPUT && card.contains(rect.center()))
+                    {
+                        in_output.insert(word.clone());
+                    }
+                    words.insert(word);
                 }
             }
             output.textures_delta.clear();
         }
     }
-    words
+    (words, in_output)
 }
 
 #[test]
 fn every_card_and_every_control_is_painted_on_some_derived_page() {
-    let words = paint_every_card();
+    let (words, in_output) = paint_every_card();
     for expected in [
-        "Slots 1–8",
-        "Slots 9–16",
+        "Kit",
         "LFOs",
         // The LFO number rides on the Rate knob rather than a heading (owner, 2026-09-22), which
         // is what took the tallest card in the instrument down by three rows.
         "Rate 1",
         "Rate 2",
         "Rate 3",
-        "Model",
         "Excitation",
         "Body",
         "Envelopes & tone",
@@ -141,7 +157,6 @@ fn every_card_and_every_control_is_painted_on_some_derived_page() {
         "Choke group",
         "MIDI channel",
         "L+R",
-        "Kit",
         "M",
         "S",
         "Master",
@@ -151,12 +166,14 @@ fn every_card_and_every_control_is_painted_on_some_derived_page() {
             "missing {expected:?}; painted {words:?}"
         );
     }
+    // The MIDI channel's reading, which the Kit card's title would otherwise stand in for.
+    assert!(in_output.contains("Kit"), "painted in Output {in_output:?}");
 }
 
 #[test]
 fn authored_cards_have_unique_stable_keys_and_fit_the_minimum_card_width() {
     let items = page_items_for(&MxmDrumMachineParams::default());
-    assert_eq!(items.len(), 8);
+    assert_eq!(items.len(), 6);
     for (index, item) in items.iter().enumerate() {
         assert_eq!(item.key, mxm_ui::paging::Key(index as u64));
         // Against the width a card is actually given, not the window's: the workspace spends its
@@ -176,14 +193,14 @@ fn authored_cards_have_unique_stable_keys_and_fit_the_minimum_card_width() {
     }
 }
 
-/// Every slot row's Mute and Solo start at the same x, so the card reads as columns.
+/// Every slot's Mute and Solo stand at the same place in its cell, so the Kit card's grid reads
+/// as columns.
 ///
-/// The owner's report of 2026-09-22 — the slots looked "thrown in with a pitch fork". `add_sized`
-/// is a floor and not a ceiling, so a long model name grew its button past the width the row
-/// computes and shoved that row's M and S out of line with the others. The name button truncates
-/// now; this is what says so.
+/// The owner's report of 2026-09-22 — the slots looked "thrown in with a pitch fork": a long model
+/// name shoved its row's M and S out of line with the others. A cell places its controls from its
+/// own edges, whatever its model is called; this is what says so.
 #[test]
-fn every_slot_rows_mute_and_solo_line_up() {
+fn every_slots_mute_and_solo_line_up() {
     let ctx = egui::Context::default();
     mxm_ui::theme::apply(&ctx);
     mxm_ui::typography::apply(&ctx);
@@ -242,18 +259,27 @@ fn every_slot_rows_mute_and_solo_line_up() {
             .filter(|(text, _)| text == glyph)
             .map(|(_, pos)| pos.x)
             .collect();
-        assert!(
-            columns.len() >= 8,
-            "expected at least eight {glyph:?} controls, painted {}",
-            columns.len()
+        assert_eq!(
+            columns.len(),
+            16,
+            "expected sixteen {glyph:?} controls, painted {columns:?}"
         );
         columns.sort_by(f32::total_cmp);
-        // Two cards share the page, so there are two legitimate columns — but each must hold all
-        // eight of its rows. Before the name button truncated, one card read
-        // [210, 210, 210, 210, 210, 210, 210, 215] and the other sprayed across four positions.
-        let within_card = columns.iter().filter(|x| **x - columns[0] < 1.0).count();
+        // One x for each column of cells, each holding the same number of slots: a ragged control
+        // starts a column of its own and leaves the counts unequal.
+        let mut counts: Vec<usize> = Vec::new();
+        for pair in columns.windows(2) {
+            if counts.is_empty() {
+                counts.push(1);
+            }
+            if pair[1] - pair[0] < 1.0 {
+                *counts.last_mut().unwrap() += 1;
+            } else {
+                counts.push(1);
+            }
+        }
         assert!(
-            within_card >= 8,
+            counts.iter().all(|c| *c == counts[0]) && 16 % counts.len() == 0,
             "{glyph:?} columns are ragged: {columns:?}"
         );
     }
