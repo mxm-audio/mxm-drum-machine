@@ -185,9 +185,6 @@ knows: its slots as the names read them (`slot_names.rs`, `DrumSlots`), its capt
   signature; never a decorative curve.
   Every card body is a `mxm_ui::tree` with computed floors; the one declared number is the
   shell's `kit::TRACE_BAND`.
-- **The room the cards leave holds a faint grid and a made-up circuit, nothing else** (mxm-ui's
-  `paging::sheets`, `show_with_sheets`; the owner, 2026-11-29: *"Remove the diagrams, keep the
-  blueprint grids"*, and *"fake electronic circuits ... As faint as the grid"*).
 - An original interface: no pads, step-key row, hardware layout, product colours or typography.
 
 ## Presets ([NOTES.md § Presets](NOTES.md#presets-and-the-audition-kits), [§ creative kits](NOTES.md#the-fifty-creative-kits))

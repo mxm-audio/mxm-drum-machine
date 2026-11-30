@@ -384,7 +384,7 @@ fn cards(
     };
     // The room the cards leave holds a faint grid and a made-up circuit (mxm-ui's
     // `paging::sheets`).
-    mxm_ui::paging::editor::show_with_sheets(
+    mxm_ui::paging::editor::show(
         ui,
         tokens,
         &items,
