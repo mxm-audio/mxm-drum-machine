@@ -367,8 +367,10 @@ velocity curve, `velocity::curve`); Soft hits drew disabled there until this cha
   chromatic key, bend or a route hold, as the live model does; the sample pack reads the same rate.
   The strike now reads the routed patch, so a route reaches a control read only at the strike. The
   same-sound digests before and after differ only in *Init / routes*, the scenario that adds routes:
-  Init, the nine audition kits and the fifty creative kits are unchanged. The limiter stays the
-  owner's call.
+  Init, the nine audition kits and the fifty creative kits are unchanged. The limiter stayed the
+  owner's call, and on 2026-12-01 the owner had it fixed: the bound moved clear of every hit Gain
+  reaches (the DSP crate's NOTES, *Events, dependencies and realtime rules*), so Gain only makes
+  it louder, as its tooltip says.
 
 **Each model's names** (`print_the_control_table`, an ignored test that prints both tables from
 `editor::controls`; — is not drawn):

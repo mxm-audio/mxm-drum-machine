@@ -524,6 +524,15 @@ enters the shipped graph.
 - Ordinary reference hits stay clear of the final emergency bound; that bound must never become an
   implicit waveshaper. The supporting renderer's output saturator sees its signal at a quarter of
   its level at reference, and Character restores full drive at +1.
+- **Clear of the bound means every hit the controls reach, not only the reference one.** The maraca
+  and pulse clap (`noise_percussion.rs`) had theirs at 1.0, which the clap's reference hit cleared by
+  0.7 dB and the maraca's by 1.6 dB: a full-velocity clap sat on it with Gain at its centre, and
+  Gain (their Noise axis, a plain level) did nothing over most of its travel. Measured through the
+  engine on 2026-12-01, the loudest either reaches, at full velocity, Gain +1 and the worst corner of
+  the other controls, is about 3.5 before the trim; the bound is now 8.0, and
+  `gain_doubles_a_full_hit_and_the_bound_never_touches_it` holds Gain to an exact doubling there.
+  The four-cell clap's Gain feeds its own `tanh` drive and reaches +3.7 dB, and the other Gain
+  controls (the rims, toms, economy and legacy models) never met a bound.
 - A coefficient that does not change every sample **may** be built once and held rather than
   rebuilt on the render path; on an always-on path it **must** be. Where that line falls, and the
   measurements behind it, are the bullet below — read the two together, because holding is not free

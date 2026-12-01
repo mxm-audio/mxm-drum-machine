@@ -19,8 +19,12 @@ use mxm_dsp::guard::{finite_or, flush};
 /// Accent at the catalogue reference velocity (0.82) with zero Dynamics; fitted levels are the
 /// recording's scale at this accent.
 const REFERENCE_ACCENT: f32 = 0.35 + 0.65 * 0.82;
-/// Final emergency bound for both voices; reference hits stay well inside it.
-const OUTPUT_BOUND: f32 = 1.0;
+/// Final emergency bound for both voices. **Every hit the controls reach stays well inside it**, a
+/// full-velocity one at the top of Gain included (`gain_doubles_a_full_hit_and_the_bound_never_touches_it`):
+/// the loudest measured, at Gain +1 and the worst corner of every other control, peaks at about 3.5
+/// (2026-12-01). At 1.0 the bound sat 0.7 dB above the clap's reference hit and clipped a full one
+/// with Gain at its centre, so Gain did nothing over most of its travel.
+const OUTPUT_BOUND: f32 = 8.0;
 
 /// Maraca gate length, envelope rise and release time constants, and the VCA threshold on the
 /// released envelope. FITTED to the acquired comparison recording in the 2026-09-19 A/B pass: the
@@ -613,6 +617,63 @@ mod tests {
                 .collect::<Vec<_>>()
         };
         assert_eq!(render(-24.0, -1.0), render(24.0, 1.0));
+    }
+
+    /// **Gain only makes a hit louder, over its whole travel** (the editor's "Only makes it louder
+    /// or softer, as Level does"): at full velocity, the top of Gain doubles every sample of the hit
+    /// at its centre, so the bound never acts. Checked at the centre and at each voice's loudest
+    /// corner of the other controls, as measured through the engine on 2026-12-01.
+    #[test]
+    fn gain_doubles_a_full_hit_and_the_bound_never_touches_it() {
+        let corner = |tone, attack, decay, noise_decay, character| Patch {
+            decay,
+            attack,
+            tone,
+            noise_decay,
+            character,
+            dynamics: -1.0,
+            ..patch()
+        };
+        let render = |clap: bool, p: Patch, noise: f32| {
+            let p = Patch { noise, ..p };
+            let mut state = mxm_rng::Xorshift64::from_state(3);
+            let (mut maraca, mut pulse) = (Maraca::new(), PulseClap::new());
+            if clap {
+                pulse.trigger(1.0, p);
+            } else {
+                maraca.trigger(1.0, p);
+            }
+            (0..72_000)
+                .map(|_| {
+                    let white = deterministic_noise(&mut state);
+                    if clap {
+                        pulse.process(p, white)
+                    } else {
+                        maraca.process(p, white)
+                    }
+                })
+                .collect::<Vec<_>>()
+        };
+        for (clap, p) in [
+            (false, patch()),
+            (false, corner(-1.0, 1.0, 1.0, -1.0, -1.0)),
+            (true, patch()),
+            (true, corner(1.0, -1.0, 1.0, -1.0, 1.0)),
+        ] {
+            let centre = render(clap, p, 0.0);
+            let top = render(clap, p, 1.0);
+            let peak = top.iter().fold(0.0_f32, |m, x| m.max(x.abs()));
+            assert!(
+                peak < 0.6 * OUTPUT_BOUND,
+                "clap {clap} {p:?}: {peak} at the top of Gain"
+            );
+            for (a, b) in centre.iter().zip(&top) {
+                assert!(
+                    (b - 2.0 * a).abs() <= 1.0e-6 * a.abs().max(1.0e-6),
+                    "clap {clap} {p:?}: {a} at the centre, {b} at the top"
+                );
+            }
+        }
     }
 
     #[test]
