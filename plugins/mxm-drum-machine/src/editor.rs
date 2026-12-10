@@ -1,0 +1,3088 @@
+//! Reflowing editor for the sixteen-slot vertical slice.
+//!
+//! **The panel names a control by the model; the host by its number** (mxm-model-drums' scheme, the
+//! owner, 2026-09-30): a knob paints its model's name for it — Tune, Decay, Snappy — over a general
+//! `Control k`, and each knob's routes are rows over the slot's four route slots, named as the knob
+//! is. **A model shows only the controls its code reads** (the owner, 2026-10-07; [`controls`]).
+
+pub mod binding;
+pub mod controls;
+mod kit;
+
+use mxm_drum_shell::editor as shell_editor;
+use mxm_drum_shell::kit as shell_kit;
+use std::collections::HashMap;
+use std::sync::Arc;
+
+use egui::Ui;
+use mxm_drum_machine_dsp::SLOT_COUNT;
+use mxm_drum_machine_dsp::engine::{Engine, SlotPatch, TriggerGroup};
+use mxm_drum_machine_dsp::model::{Capabilities, ModelId, available};
+use mxm_ui::control::{self, ParamView, Size, Steps, Wave, Wheel};
+use mxm_ui::space::{MIN_TARGET, SPACE_2, SPACE_3, SPACE_5};
+use mxm_ui::theme::Tokens;
+use mxm_ui::tree::{
+    self, Height, Kind, Node, group, leaf, pad, pad_all, row_gap, stack, stack_gap,
+};
+use nice_plug::context::gui::GuiContext;
+use nice_plug::prelude::*;
+
+use self::binding::{Bound, selector as bound_selector, set_together};
+use crate::params::control as general;
+use crate::params::{CONTROLS, MxmDrumMachineParams, SlotParams, at, slot_ids};
+use crate::routes::{ROUTES, RouteParams, RouteTarget, SourceChoice};
+use crate::telemetry::Telemetry;
+
+pub use mxm_preset::PresetUi;
+
+/// The opening size: the quarter-4K budget, hugged. MEASURED by
+/// `the_opening_size_is_the_budget_hugged`, which fails with the size it should be — it was
+/// (1600, 850) by hand, which opened 320 px narrower and 124 px taller than the panel wanted; it fell
+/// again on 2026-10-07, when the kick at Init stopped drawing the Noise knobs it does not read, and
+/// grew on 2026-10-14, when each slot's number became its name box, and again on 2026-11-28, when
+/// the slot rows and the Model card became the Kit card's grid.
+const REFERENCE: (u32, u32) = (1750, 1040);
+/// The smallest window this editor advertises: the wider of the widest card with the workspace's
+/// gutters and the app bar at its last compact step, Resample and Export samples in its `…` menu.
+/// The Kit card decides it, its 4 × 4 at 637.75 pt (the owner, 2026-11-28); the bar alone needs
+/// 444, which `the_app_bar_holds_in_the_minimum_window` measures from here up.
+const MINIMUM: (u32, u32) = (670, 320);
+
+/// How much of the minimum window a card actually gets, once the workspace gutters are spent.
+/// A card floor above this cannot fit at the advertised minimum, whatever the window says.
+pub const MINIMUM_CARD_WIDTH: f32 = MINIMUM.0 as f32 - 2.0 * SPACE_5;
+/// The keyboard cursor's card for the app bar's Master, outside the paging keys 0…5.
+const MASTER_CARD: u64 = 64;
+/// The same, for the app bar's Resample toggle.
+const RESAMPLE_CARD: u64 = 65;
+/// The keys of the slots' waveforms on the Kit card in the keyboard cursor's registry, one a slot.
+/// Not parameters: OPEN on one strikes its slot (`kit::show`).
+pub const SLOT_WAVE_KEYS: [&str; SLOT_COUNT] = [
+    "slot_wave_1",
+    "slot_wave_2",
+    "slot_wave_3",
+    "slot_wave_4",
+    "slot_wave_5",
+    "slot_wave_6",
+    "slot_wave_7",
+    "slot_wave_8",
+    "slot_wave_9",
+    "slot_wave_10",
+    "slot_wave_11",
+    "slot_wave_12",
+    "slot_wave_13",
+    "slot_wave_14",
+    "slot_wave_15",
+    "slot_wave_16",
+];
+
+/// The keys of the slots' name boxes in the keyboard cursor's registry, one a slot. Not
+/// parameters: a name is the song's state (`crate::slot_names`).
+pub const SLOT_NAME_KEYS: [&str; SLOT_COUNT] = [
+    "slot_name_1",
+    "slot_name_2",
+    "slot_name_3",
+    "slot_name_4",
+    "slot_name_5",
+    "slot_name_6",
+    "slot_name_7",
+    "slot_name_8",
+    "slot_name_9",
+    "slot_name_10",
+    "slot_name_11",
+    "slot_name_12",
+    "slot_name_13",
+    "slot_name_14",
+    "slot_name_15",
+    "slot_name_16",
+];
+/// The cards, in paging order.
+const TITLES: [&str; 6] = [
+    "Kit",
+    "LFOs",
+    "Excitation",
+    "Body",
+    "Envelopes & tone",
+    // The output stage ends the signal chain (design system §3.4), so it is the last card.
+    "Output",
+];
+/// Resample's help, on the bar's toggle and on its row in the `…` menu alike.
+const RESAMPLE_HELP: &str = "Plays every slot from a recording of itself; Tune, Decay and Soft hits still work. To change anything else, turn this off, edit, and turn it on again.";
+
+const OUTPUT_OPTIONS: [&str; 17] = [
+    "L+R", "1", "2", "3", "4", "5", "6", "7", "8", "9", "10", "11", "12", "13", "14", "15", "16",
+];
+const CHOKE_GROUP_OPTIONS: [&str; 17] = [
+    "Off", "1", "2", "3", "4", "5", "6", "7", "8", "9", "10", "11", "12", "13", "14", "15", "16",
+];
+/// The kit-wide output row's cells, in [`KitOutputs`] order.
+const KIT_OUTPUT_OPTIONS: [&str; 2] = ["L+R", "Own outputs"];
+/// The keyboard cursor's name for the kit-wide output row. Not a parameter id: the row writes the
+/// sixteen `output_*` settings and stores nothing of its own.
+const KIT_OUTPUTS_ID: &str = "outputs_all";
+const MIDI_CHANNEL_OPTIONS: [&str; 17] = [
+    "Kit", "Ch 1", "Ch 2", "Ch 3", "Ch 4", "Ch 5", "Ch 6", "Ch 7", "Ch 8", "Ch 9", "Ch 10",
+    "Ch 11", "Ch 12", "Ch 13", "Ch 14", "Ch 15", "Ch 16",
+];
+
+pub type MxmDrumMachineEditor = mxm_editor::Editor<MxmDrumMachineApp>;
+
+pub fn create(
+    params: Arc<MxmDrumMachineParams>,
+    telemetry: Arc<Telemetry>,
+    spawn: Spawn,
+    wake: Wake,
+) -> Option<MxmDrumMachineEditor> {
+    mxm_editor::create(
+        crate::NAME,
+        REFERENCE,
+        MINIMUM,
+        MxmDrumMachineApp::new(params, telemetry, Some(spawn), wake),
+    )
+}
+
+/// Wakes a host that has let the plugin sleep, so a slot asked to be heard sounds now
+/// (`Signals::request_audition`).
+pub type Wake = Arc<dyn Fn() + Send + Sync>;
+
+/// Submits a background task from the editor.
+///
+/// Export renders and writes files, so it belongs to the worker and never to an editor frame or
+/// the audio thread. Boxing the executor keeps `panel` testable: a headless test passes `None`
+/// and draws the same card without a host.
+pub type Spawn = Arc<dyn Fn(crate::CaptureTask) + Send + Sync>;
+
+pub struct MxmDrumMachineApp {
+    params: Arc<MxmDrumMachineParams>,
+    telemetry: Arc<Telemetry>,
+    spawn: Option<Spawn>,
+    wake: Wake,
+    selected_slot: usize,
+    text_entry: HashMap<&'static str, Option<String>>,
+    presets: PresetUi,
+    nav: mxm_ui::navigation::State,
+}
+
+impl MxmDrumMachineApp {
+    fn new(
+        params: Arc<MxmDrumMachineParams>,
+        telemetry: Arc<Telemetry>,
+        spawn: Option<Spawn>,
+        wake: Wake,
+    ) -> Self {
+        let params_for_presets = Arc::clone(&params);
+        Self {
+            params,
+            telemetry,
+            spawn,
+            wake,
+            selected_slot: 0,
+            text_entry: HashMap::new(),
+            presets: PresetUi::new(params_for_presets.as_ref()),
+            nav: mxm_ui::navigation::State::default(),
+        }
+    }
+}
+
+impl mxm_editor::Panel for MxmDrumMachineApp {
+    fn ui(&mut self, ui: &mut Ui, context: &GuiContext) {
+        let (telemetry, wake) = (&self.telemetry, &self.wake);
+        let audition = |slot: usize| {
+            telemetry.signals.request_audition(slot);
+            wake();
+        };
+        panel(
+            ui,
+            &self.params,
+            &self.telemetry,
+            &context.param_setter(),
+            &mut self.selected_slot,
+            &mut self.text_entry,
+            &mut self.presets,
+            &mut self.nav,
+            self.spawn.as_ref(),
+            &audition,
+        );
+        // A name typed, or emptied by a kit load or Init: the host hears of it.
+        crate::slot_names::announce(self.params.as_ref(), context);
+    }
+}
+
+/// The app bar's Resample and Export as the shell draws them (`mxm_drum_shell::editor`).
+fn resample_bar<'a>(
+    params: &'a MxmDrumMachineParams,
+    telemetry: &'a Telemetry,
+    export: Option<&'a dyn Fn(f32, std::path::PathBuf)>,
+) -> shell_editor::Bar<'a> {
+    shell_editor::Bar {
+        resample: &params.resample,
+        help: RESAMPLE_HELP,
+        card: RESAMPLE_CARD,
+        signals: &telemetry.signals,
+        export,
+        ids: shell_editor::Ids::new("mxm-drum-machine"),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn panel(
+    ui: &mut Ui,
+    params: &MxmDrumMachineParams,
+    telemetry: &Telemetry,
+    setter: &ParamSetter<'_>,
+    selected_slot: &mut usize,
+    text_entry: &mut HashMap<&'static str, Option<String>>,
+    presets: &mut PresetUi,
+    nav: &mut mxm_ui::navigation::State,
+    spawn: Option<&Spawn>,
+    audition: &dyn Fn(usize),
+) {
+    let tokens = tokens_for(ui);
+    // The app bar's Resample and Export (`mxm_drum_shell::editor`): a pack asked for goes to the
+    // capture thread, through the plugin's GUI task.
+    let export_pack = spawn.map(|spawn| {
+        move |sample_rate, destination| {
+            spawn(crate::CaptureTask::ExportPack {
+                sample_rate,
+                destination: Some(destination),
+            });
+        }
+    });
+    let bar = resample_bar(
+        params,
+        telemetry,
+        export_pack
+            .as_ref()
+            .map(|export| export as &dyn Fn(f32, std::path::PathBuf)),
+    );
+    // No capture is serviced here. `process` asks for one through telemetry and the plugin's own
+    // capture thread answers, so that an instrument whose GUI is closed still re-renders when a
+    // parameter moves — `mxm_drum_shell::capture` has the history. Only export starts in a frame.
+    ui.ctx()
+        .request_repaint_after(std::time::Duration::from_millis(50));
+
+    if let Some(request) = telemetry.dev.take_view()
+        && let Some(category) = mxm_ui::paging::Category::from_request(request)
+    {
+        mxm_ui::paging::editor::request_category(ui.ctx(), category);
+    }
+    mxm_ui::shell::developer_theme(ui.ctx(), &telemetry.dev);
+    if let Some(open) = telemetry.dev.take_browser() {
+        presets.set_browser_open(open);
+    }
+
+    let busy = presets.holds_the_keyboard() || text_entry.values().any(Option::is_some);
+    mxm_ui::paging::editor::hold(ui.ctx(), busy);
+    mxm_ui::navigation::paged_with_bar(ui.ctx(), nav, busy, &[RESAMPLE_CARD, MASTER_CARD]);
+
+    mxm_ui::AppBar::new(crate::NAME).show_with(
+        ui,
+        &tokens,
+        |ui| mxm_preset::ui::preset_row(ui, &tokens, params, setter, presets),
+        |ui| {
+            mxm_ui::shell::peak_meter(ui, &tokens, &telemetry.meter);
+            // Design system §3.1 slot 6: the whole kit's output control sits beside its meter,
+            // not among one slot's controls.
+            mxm_ui::navigation::bar_card(ui, MASTER_CARD, |ui| {
+                ui.scope(|ui| {
+                    Bound::new(
+                        "master",
+                        &params.master,
+                        "Overall volume of the whole kit, on every output.",
+                    )
+                    .slider_inline(ui, &tokens, setter, text_entry, 96.0);
+                })
+                .response
+                .rect
+            });
+            mxm_ui::shell::zoom_control(ui);
+            mxm_ui::shell::editor_theme_control(ui);
+            // Added last, so the right-to-left group puts the pair at its left edge.
+            //
+            // **Kit-wide, so it belongs here and not on a card** (owner, 2026-09-22). Every card
+            // but the slot pickers and the LFOs is the *selected slot's*, so a global Resample
+            // sitting on the Output card read as "resample this drum". It is the same reason
+            // §3.1 slot 6 already keeps Master beside the meter rather than among one slot's
+            // controls — see the comment above.
+            //
+            // **The last thing a narrow bar gives up** (the owner, 2026-09-26): past every other
+            // compact step the pair is listed in the `…` menu, so the menu stays whole in a window
+            // as narrow as one card. Its cursor card leaves with it.
+            let items = shell_editor::menu_items(ui.ctx(), &bar);
+            if mxm_ui::shell::product_actions(ui, items, |ui| {
+                shell_editor::pair(ui, &tokens, &bar, setter);
+            })
+            .is_none()
+            {
+                mxm_ui::navigation::bar_card_absent(ui.ctx(), RESAMPLE_CARD);
+            }
+        },
+    );
+    match mxm_ui::shell::take_product_action(ui.ctx()) {
+        Some(shell_editor::RESAMPLE_ITEM) => {
+            let engaged = params.resample.value();
+            set_together(
+                setter,
+                &[(&params.resample, if engaged { 0.0 } else { 1.0 })],
+            );
+        }
+        Some(shell_editor::EXPORT_ITEM) => shell_editor::start_export(ui.ctx(), &bar),
+        _ => {}
+    }
+    shell_editor::collect_export(ui.ctx(), &bar);
+    mxm_preset::ui::overlays(ui, &tokens, params, setter, presets);
+
+    let slot_peaks = telemetry.take_slot_peaks();
+    egui::CentralPanel::default()
+        .frame(
+            egui::Frame::new()
+                .fill(tokens.canvas)
+                .inner_margin(egui::Margin::same(SPACE_5 as i8)),
+        )
+        .show(ui, |ui| {
+            cards(
+                ui,
+                &tokens,
+                params,
+                setter,
+                selected_slot,
+                text_entry,
+                slot_peaks,
+                telemetry.tempo.get(),
+                audition,
+            );
+        });
+}
+
+#[allow(clippy::too_many_arguments)]
+fn cards(
+    ui: &mut Ui,
+    tokens: &Tokens,
+    params: &MxmDrumMachineParams,
+    setter: &ParamSetter<'_>,
+    selected_slot: &mut usize,
+    text_entry: &mut HashMap<&'static str, Option<String>>,
+    slot_peaks: [f32; SLOT_COUNT],
+    tempo: Option<f64>,
+    audition: &dyn Fn(usize),
+) {
+    // Every card is built around the slot selected when the frame began. A click on another slot
+    // lands on the next frame, which rebuilds every tree around it — so there is nothing to
+    // invalidate and no revision to pass.
+    let slot = *selected_slot;
+    let items = page_items(ui, params, slot);
+    let text_editing = text_entry.values().any(Option::is_some);
+    let mut live = Live {
+        params,
+        setter,
+        selected_slot,
+        entries: text_entry,
+        peaks: slot_peaks,
+        text_editing,
+        tempo,
+        audition,
+    };
+    // The room the cards leave holds a faint grid and a made-up circuit (mxm-ui's
+    // `paging::sheets`).
+    mxm_ui::paging::editor::show(
+        ui,
+        tokens,
+        &items,
+        &[],
+        text_editing,
+        &mut |ui, index| card(ui, index, params, slot),
+        &mut |ui, _, leaf, rect| paint(ui, tokens, leaf, rect, &mut live),
+    );
+}
+
+/// Every paging item, each floor computed from its card's tree in `ui`'s fonts for the slot being
+/// edited, and each card exactly as wide as that floor: its ceiling is its floor
+/// (`plans/plan-editor-standard.md` A1).
+pub fn page_items(
+    ui: &Ui,
+    params: &MxmDrumMachineParams,
+    selected_slot: usize,
+) -> Vec<mxm_ui::paging::Item<'static>> {
+    use mxm_ui::flow::Card;
+    use mxm_ui::paging::{Category, Item, Key};
+    const CATEGORIES: [Category; 6] = [
+        Category::Performance,
+        Category::Modulators,
+        Category::Generators,
+        Category::Generators,
+        Category::Tone,
+        Category::Tone,
+    ];
+    const KINDS: [&str; 6] = ["Kit", "LFO", "Shape", "Shape", "Shape", "Output"];
+    TITLES
+        .iter()
+        .enumerate()
+        .map(|(index, title)| {
+            let content =
+                mxm_ui::tree::card_floor(ui, title, &card(ui, index, params, selected_slot));
+            // The Kit card is the owner's 4 × 4 at every width, four cells a line at their
+            // narrowest, about the two slot cards' size before it (the owner, 2026-11-28); half a
+            // point over, so rounding never drops the line to three.
+            let card = if index == KIT {
+                let four = content + 3.0 * shell_kit::column(ui) + 0.5;
+                Card::new(title, four).capped(four)
+            } else {
+                Card::new(title, content).capped(content)
+            };
+            Item {
+                key: Key(index as u64),
+                card,
+                category: CATEGORIES[index],
+                kind: KINDS[index],
+            }
+        })
+        .collect()
+}
+
+// ---------------------------------------------------------------------------------------------
+// The cards, as trees (plans/plan-layout-tree.md). Each card is described once — `card` — and that
+// one description is both measured (its floor and its height) and drawn, leaf by leaf, through the
+// bindings (`paint`). Nothing is typed and nothing is drawn to learn a size. What a card holds
+// follows the selected slot: its model's labels, what it can shape, and its route stacks.
+// ---------------------------------------------------------------------------------------------
+
+/// One of the selected slot's knobs and the route stack beneath it: a general control by number,
+/// or the output stage's Level or Pan.
+#[derive(Clone, Copy, Debug, Hash, PartialEq, Eq)]
+enum Axis {
+    /// General control `k`, 1…20 (`params::control` names the eleven this machine uses).
+    Control(u8),
+    Level,
+    Pan,
+}
+
+/// The shaping cards' knobs, by control number, in rows: **each a model shows** (`controls`).
+const EXCITATION: &[&[usize]] = &[&[general::TUNE, general::ATTACK, general::DYNAMICS]];
+const BODY: &[&[usize]] = &[&[general::BODY, general::NOISE, general::CHARACTER]];
+const ENVELOPES_TONE: &[&[usize]] = &[
+    &[general::DECAY, general::TONE, general::NOISE_DECAY],
+    &[general::PITCH_ENV, general::PITCH_DECAY],
+];
+
+impl Axis {
+    #[cfg(test)]
+    const TUNE: Self = Self::Control(general::TUNE as u8);
+    #[cfg(test)]
+    const DECAY: Self = Self::Control(general::DECAY as u8);
+    #[cfg(test)]
+    const BODY: Self = Self::Control(general::BODY as u8);
+
+    /// The general control it is, by number; `None` for Level and Pan.
+    fn control(self) -> Option<usize> {
+        match self {
+            Self::Control(k) => Some(usize::from(k)),
+            Self::Level | Self::Pan => None,
+        }
+    }
+
+    /// **Whether `model`'s panel shows it** (the owner, 2026-10-07: only the controls that do
+    /// something for that model, from `controls`' table). Level and Pan always; a legacy Off or an
+    /// unavailable id, which plays nothing, keeps the eleven general controls, every one disabled,
+    /// so its cards stay what they are.
+    fn shown(self, model: ModelId) -> bool {
+        match self.control() {
+            None => true,
+            Some(k) if available(model).is_none() => k <= general::USED,
+            Some(k) => controls::face(model, k).is_some(),
+        }
+    }
+
+    /// What its knob and its route rows are called on `model`'s panel: the model's own name for
+    /// the control, or — where the model does not show it — the control's general name.
+    fn name(self, model: ModelId) -> &'static str {
+        match self {
+            Self::Level => "Level",
+            Self::Pan => "Pan",
+            Self::Control(k) => {
+                let k = usize::from(k);
+                controls::face(model, k).map_or_else(|| controls::general_name(k), |f| f.name)
+            }
+        }
+    }
+
+    /// What it tells the player, on hover: what it does to `model`.
+    fn help(self, model: ModelId) -> &'static str {
+        match self {
+            Self::Level => "Volume of the selected slot.",
+            Self::Pan => "Stereo position; a slot on an output of its own ignores it.",
+            Self::Control(k) => {
+                let k = usize::from(k);
+                controls::face(model, k).map_or_else(|| controls::general_help(k), |f| f.help)
+            }
+        }
+    }
+
+    /// The axis's parameter in `slot`, as its knob draws it.
+    fn bound(self, params: &MxmDrumMachineParams, slot: usize) -> Bound<'_> {
+        let p = &params.slots[slot];
+        let model = p.model_id();
+        let ids = slot_ids(slot);
+        match self {
+            Self::Level => Bound::new(ids[at::LEVEL], &p.level, self.help(model)),
+            Self::Pan => Bound::new(ids[at::PAN], &p.pan, self.help(model)).bipolar(),
+            Self::Control(k) => {
+                let k = usize::from(k);
+                Bound::new(ids[at::control(k)], p.controls.get(k), self.help(model))
+                    .labelled(self.name(model))
+                    .bipolar()
+            }
+        }
+    }
+
+    /// Whether the selected slot can move it now: a control its model uses, narrowed while Resample
+    /// holds the slot frozen ([`shaping_capabilities`]). A shown control it cannot move draws
+    /// disabled.
+    fn enabled(self, capabilities: &Capabilities) -> bool {
+        match self.control() {
+            None => true,
+            Some(general::TUNE) => capabilities.pitch,
+            Some(general::DECAY) => capabilities.decay,
+            Some(general::TONE) => capabilities.tone,
+            Some(general::ATTACK) => capabilities.attack,
+            Some(general::DYNAMICS) => capabilities.dynamics,
+            Some(general::PITCH_ENV) => capabilities.pitch_envelope,
+            Some(general::PITCH_DECAY) => capabilities.pitch_decay,
+            Some(general::BODY) => capabilities.body,
+            Some(general::NOISE) => capabilities.noise,
+            Some(general::NOISE_DECAY) => capabilities.noise_decay,
+            Some(general::CHARACTER) => capabilities.character,
+            Some(_) => false,
+        }
+    }
+
+    /// What its route rows carry.
+    fn target(self) -> RouteTarget {
+        match self {
+            Self::Control(k) => RouteTarget::Control(k),
+            Self::Level => RouteTarget::Level,
+            Self::Pan => RouteTarget::Pan,
+        }
+    }
+
+    /// The line over its route rows: its name, and — for a control `model` does not show, whose
+    /// routes are kept on the panel so that nothing is dropped unseen — that it is unused.
+    fn stack_label(self, model: ModelId) -> String {
+        if self.shown(model) {
+            self.name(model).to_owned()
+        } else {
+            format!("{} (unused)", self.name(model))
+        }
+    }
+}
+
+/// What a leaf of this editor's cards draws. Hashed by what it names — a slot, an LFO, an axis of a
+/// slot — which is also what keeps its widget ids stable when a route appears above it.
+#[derive(Clone, Debug, Hash)]
+enum Leaf {
+    /// One slot's cell on the Kit card: its waveform, name, Mute, Solo and model.
+    Slot(usize),
+    /// A kit LFO's rate knob, its Sync switch and its shapes.
+    Rate(usize),
+    Sync(usize),
+    Shape(usize),
+    /// An axis's knob and its routes, by slot.
+    Knob(usize, Axis),
+    Routes(usize, Axis),
+    Output(usize),
+    KitOutputs,
+    ChokeGroup(usize),
+    MidiChannel(usize),
+}
+
+/// The Kit card's index in [`TITLES`].
+const KIT: usize = 0;
+/// The kit-wide output row's painted label.
+const KIT_OUTPUTS_LABEL: &str = "All slots";
+
+/// Card `index`'s body, as a tree, for the slot being edited.
+fn card(ui: &Ui, index: usize, params: &MxmDrumMachineParams, slot: usize) -> Node<Leaf> {
+    let capabilities = shaping_capabilities(params, slot);
+    match index {
+        // The sixteen slots as a grid of their cells, a divisor of sixteen a line (`kit`).
+        KIT => Node::Grid {
+            gap: shell_kit::GAP,
+            row_gap: shell_kit::GAP,
+            column: shell_kit::column(ui),
+            even: true,
+            children: (0..SLOT_COUNT)
+                .map(|slot| {
+                    leaf(
+                        Leaf::Slot(slot),
+                        Kind::Custom {
+                            min_width: shell_kit::cell_width(ui),
+                            height: Height::Fixed(shell_kit::cell_height()),
+                            fills: true,
+                        },
+                    )
+                })
+                .collect(),
+        },
+        1 => stack(
+            (0..3)
+                .map(|index| {
+                    let lfo = group(vec![lfo_row(ui, params, index)]);
+                    if index == 0 { lfo } else { pad(SPACE_3, lfo) }
+                })
+                .collect(),
+        ),
+        2 => shaping(ui, params, slot, &capabilities, EXCITATION, &[]),
+        3 => shaping(ui, params, slot, &capabilities, BODY, &[]),
+        // The last shaping card also keeps any route still aimed at a control no model of this
+        // machine uses (12–20), so a route the host set there is seen, never silently dropped.
+        4 => shaping(
+            ui,
+            params,
+            slot,
+            &capabilities,
+            ENVELOPES_TONE,
+            &(general::USED + 1..=CONTROLS).collect::<Vec<_>>(),
+        ),
+        // The selected slot's output stage: how loud it is, where it sits and where it leaves,
+        // followed by the one kit-wide row that routes every slot at once. The kit-wide controls
+        // proper — Master, and Resample with its export — are in the app bar, where design system
+        // §3.1 puts what belongs to the whole instrument rather than to one slot.
+        _ => {
+            let p = &params.slots[slot];
+            stack(vec![
+                knob_row(ui, params, slot, &capabilities, &[Axis::Level, Axis::Pan]),
+                pad(
+                    SPACE_3,
+                    routes_leaf(ui, params, slot, Axis::Level, &capabilities),
+                ),
+                routes_leaf(ui, params, slot, Axis::Pan, &capabilities),
+                pad(
+                    SPACE_3,
+                    selector_leaf(Leaf::Output(slot), &p.output, &OUTPUT_OPTIONS),
+                ),
+                leaf(
+                    Leaf::KitOutputs,
+                    Kind::Segmented {
+                        label: KIT_OUTPUTS_LABEL.to_owned(),
+                        options: KIT_OUTPUT_OPTIONS.map(str::to_owned).to_vec(),
+                        beside: None,
+                    },
+                ),
+                selector_leaf(Leaf::ChokeGroup(slot), &p.choke_group, &CHOKE_GROUP_OPTIONS),
+                selector_leaf(
+                    Leaf::MidiChannel(slot),
+                    &p.midi_channel,
+                    &MIDI_CHANNEL_OPTIONS,
+                ),
+            ])
+        }
+    }
+}
+
+/// A shaping card: rows of the knobs the slot's model shows (`rows`, by control number), then —
+/// `SPACE_3` below them — each shown knob's route stack, in the order its knob reads. **A control
+/// the model does not show has no knob**, and its stack is drawn only while a route is still aimed
+/// at it, as are those of `unused` controls: so a route left on a control by a change of model is
+/// seen and can be removed, never kept unseen. A shown control the slot cannot move now (Resample)
+/// is disabled, knob and stack both.
+fn shaping(
+    ui: &Ui,
+    params: &MxmDrumMachineParams,
+    slot: usize,
+    capabilities: &Capabilities,
+    rows: &[&[usize]],
+    unused: &[usize],
+) -> Node<Leaf> {
+    let p = &params.slots[slot];
+    let model = p.model_id();
+    let axis = |k: usize| Axis::Control(k as u8);
+    let mut body: Vec<Node<Leaf>> = rows
+        .iter()
+        .map(|row| {
+            row.iter()
+                .map(|&k| axis(k))
+                .filter(|axis| axis.shown(model))
+                .collect::<Vec<_>>()
+        })
+        .filter(|axes| !axes.is_empty())
+        .map(|axes| knob_row(ui, params, slot, capabilities, &axes))
+        .collect();
+    let stacks = rows
+        .iter()
+        .flat_map(|row| row.iter())
+        .chain(unused)
+        .map(|&k| axis(k))
+        .filter(|axis| axis.shown(model) || !routes_on(p, axis.target()).is_empty());
+    for (n, axis) in stacks.enumerate() {
+        let routes = routes_leaf(ui, params, slot, axis, capabilities);
+        body.push(if n == 0 { pad(SPACE_3, routes) } else { routes });
+    }
+    stack(body)
+}
+
+/// The collection's knob row (`mxm_ui::tree::knob_row`), an axis the slot cannot move now dimmed in
+/// its column.
+fn knob_row(
+    ui: &Ui,
+    params: &MxmDrumMachineParams,
+    slot: usize,
+    capabilities: &Capabilities,
+    axes: &[Axis],
+) -> Node<Leaf> {
+    mxm_ui::tree::knob_row(
+        ui,
+        axes.iter()
+            .map(|axis| {
+                let bound = axis.bound(params, slot);
+                let knob = leaf(
+                    Leaf::Knob(slot, *axis),
+                    Kind::Knob {
+                        name: bound.painted().to_owned(),
+                        widest: mxm_ui::control::widest_value(|n| bound.param.format(n as f32)),
+                        size: Size::Standard,
+                        // In the collection's knob row, which sizes the columns.
+                        column: 0.0,
+                    },
+                );
+                let knob = if axis.enabled(capabilities) {
+                    knob
+                } else {
+                    tree::disabled(knob)
+                };
+                (Size::Standard, knob)
+            })
+            .collect(),
+    )
+}
+
+/// An axis's routes. A composite with a rule of its own — its floor is every source a row could
+/// show — so it states its size ([`stack_size`]) and fills the card's width.
+fn routes_leaf(
+    ui: &Ui,
+    params: &MxmDrumMachineParams,
+    slot: usize,
+    axis: Axis,
+    capabilities: &Capabilities,
+) -> Node<Leaf> {
+    let p = &params.slots[slot];
+    let model = p.model_id();
+    let size = stack_size(ui, &axis.stack_label(model), p, axis, model);
+    let stack = leaf(
+        Leaf::Routes(slot, axis),
+        Kind::Custom {
+            min_width: size.x,
+            height: Height::Fixed(size.y),
+            fills: true,
+        },
+    );
+    // An unused control's routes stay live, so they can be removed.
+    if !axis.shown(model) || axis.enabled(capabilities) {
+        stack
+    } else {
+        tree::disabled(stack)
+    }
+}
+
+/// One of the Output card's caret selectors, labelled by its parameter.
+fn selector_leaf(key: Leaf, param: &dyn binding::ErasedParam, options: &[&str]) -> Node<Leaf> {
+    leaf(
+        key,
+        Kind::Selector {
+            label: param.name().to_owned(),
+            options: options.iter().map(|option| (*option).to_owned()).collect(),
+            caption: false,
+            width: None,
+        },
+    )
+}
+
+/// One LFO: **the knob carries its number, and there is no heading** (owner, 2026-09-22) — three
+/// strong titles made the card the tallest in the instrument for three words the knob beside them
+/// could say instead. Beside the knob, `SPACE_3` past the row's spacing, Sync and then the shapes,
+/// **stacked beside it rather than below it** (owner, 2026-09-22): that spends the empty column
+/// beside the knob instead of another full-width row. Sync is dropped clear of the knob's name box,
+/// so its top edge sits on the bottom of "LFO rate N"; the shapes carry **no label line**, because
+/// the rate knob names the LFO and a label would cost each row a line of height.
+fn lfo_row(ui: &Ui, params: &MxmDrumMachineParams, index: usize) -> Node<Leaf> {
+    let lfo = lfo(params, index);
+    row_gap(
+        ui.spacing().item_spacing.x,
+        vec![
+            leaf(
+                Leaf::Rate(index),
+                Kind::Knob {
+                    name: lfo.label.to_owned(),
+                    widest: binding::synced_widest(lfo.rate, crate::params::LFO_SYNC.span),
+                    size: Size::Standard,
+                    column: mxm_ui::control::KNOB_COLUMN_MIN,
+                },
+            ),
+            pad_all(
+                0.0,
+                SPACE_3,
+                0.0,
+                stack_gap(
+                    SPACE_2,
+                    vec![
+                        // Tempo sync, the collection's quarter note (`plans/plan-tempo-sync-controls.md`).
+                        pad(
+                            mxm_ui::control::name_box_height(ui),
+                            leaf(Leaf::Sync(index), Kind::SyncToggle),
+                        ),
+                        leaf(
+                            Leaf::Shape(index),
+                            Kind::Waves {
+                                label: None,
+                                count: LFO_SHAPES.len(),
+                                marks: Vec::new(),
+                                beside: None,
+                            },
+                        ),
+                    ],
+                ),
+            ),
+        ],
+    )
+}
+
+/// Everything a leaf draws with: the parameters and their host, the editor's selection and text
+/// buffers, and the slot peaks taken once before the frame (mxm-kit's
+/// `docs/plugin-conventions.md`, *Editor contract*: destructive telemetry is read once).
+struct Live<'a, 'b> {
+    params: &'a MxmDrumMachineParams,
+    setter: &'a ParamSetter<'b>,
+    /// A cell's click writes it and lands next frame, when every card is built around it.
+    selected_slot: &'a mut usize,
+    entries: &'a mut HashMap<&'static str, Option<String>>,
+    peaks: [f32; SLOT_COUNT],
+    /// A value is being typed somewhere, so the slot cells hold still.
+    text_editing: bool,
+    /// The host tempo in force: a synced rate reads its division with one and its hertz without.
+    tempo: Option<f64>,
+    /// Strikes a slot to hear it (`Signals::request_audition`).
+    audition: &'a dyn Fn(usize),
+}
+
+/// Draws one leaf, in the `Ui` the tree bounded to `rect`, through the bindings — so the controls,
+/// their gestures and their names are exactly what they were.
+fn paint(ui: &mut Ui, tokens: &Tokens, leaf: &Leaf, rect: egui::Rect, live: &mut Live<'_, '_>) {
+    let params = live.params;
+    let setter = live.setter;
+    match *leaf {
+        Leaf::Slot(index) => kit::show(
+            ui,
+            tokens,
+            rect,
+            params,
+            index,
+            live.selected_slot,
+            live.peaks[index],
+            setter,
+            live.entries,
+            live.text_editing,
+            live.audition,
+        ),
+        Leaf::Rate(index) => {
+            let lfo = lfo(params, index);
+            let ladder = crate::params::LFO_SYNC;
+            let reading = lfo
+                .sync
+                .value()
+                .then(|| {
+                    ladder.shown(
+                        lfo.rate.unmodulated_normalized_value(),
+                        live.tempo,
+                        f64::from(lfo.rate.preview_plain(0.0)),
+                        f64::from(lfo.rate.preview_plain(1.0)),
+                    )
+                })
+                .flatten()
+                .map(mxm_tempo::Division::label);
+            let rate = Bound::new(
+                lfo.rate_id,
+                lfo.rate,
+                "How fast this LFO runs; with Sync on, a note length.",
+            )
+            .labelled(lfo.label);
+            if let Some(reading) = reading {
+                rate.knob_with_reading(
+                    ui,
+                    tokens,
+                    setter,
+                    Size::Standard,
+                    rect.width(),
+                    live.entries,
+                    reading,
+                );
+            } else {
+                rate.knob(
+                    ui,
+                    tokens,
+                    setter,
+                    Size::Standard,
+                    rect.width(),
+                    live.entries,
+                );
+            }
+        }
+        Leaf::Sync(index) => {
+            let lfo = lfo(params, index);
+            binding::sync_picture(ui, tokens, lfo.sync_id, lfo.sync, setter);
+        }
+        Leaf::Shape(index) => {
+            let lfo = lfo(params, index);
+            // Each picture is still named in full for a screen reader and on hover.
+            binding::segmented_waves_unlabelled(
+                ui,
+                tokens,
+                lfo.shape_id,
+                lfo.shape,
+                &LFO_SHAPES,
+                &LFO_DETAILS,
+                setter,
+            );
+        }
+        Leaf::Knob(slot, axis) => axis.bound(params, slot).knob(
+            ui,
+            tokens,
+            setter,
+            Size::Standard,
+            rect.width(),
+            live.entries,
+        ),
+        Leaf::Routes(slot, axis) => route_stack(
+            ui,
+            tokens,
+            &params.slots[slot],
+            slot,
+            axis,
+            setter,
+            live.entries,
+        ),
+        Leaf::Output(slot) => bound_selector(
+            ui,
+            tokens,
+            slot_ids(slot)[at::OUTPUT],
+            &params.slots[slot].output,
+            &OUTPUT_OPTIONS,
+            None,
+            "Where this slot plays: the main stereo output, or an output of its own.",
+            setter,
+        ),
+        Leaf::KitOutputs => kit_outputs_row(ui, tokens, params, setter),
+        Leaf::ChokeGroup(slot) => bound_selector(
+            ui,
+            tokens,
+            slot_ids(slot)[at::CHOKE_GROUP],
+            &params.slots[slot].choke_group,
+            &CHOKE_GROUP_OPTIONS,
+            None,
+            "Slots sharing a group cut each other, whichever models they are: an open and a closed sound, or a long and a short one.",
+            setter,
+        ),
+        Leaf::MidiChannel(slot) => bound_selector(
+            ui,
+            tokens,
+            slot_ids(slot)[at::MIDI_CHANNEL],
+            &params.slots[slot].midi_channel,
+            &MIDI_CHANNEL_OPTIONS,
+            None,
+            "Use the kit note, or claim a MIDI channel and play this slot by note: pitched drums in tune at concert pitch, others around note 60.",
+            setter,
+        ),
+    }
+}
+
+/// The kit LFOs' six shapes, in `LfoShape`'s order, drawn rather than named (design system §7.3)
+/// in two rows of three — the owner's choice for a list one longer than a row may hold.
+/// What each LFO shape does, in [`LFO_SHAPES`]' order (design system §7.3; the owner, 2026-09-27:
+/// the cells of a row do not share one sentence).
+const LFO_DETAILS: [&str; 6] = [
+    "A smooth wobble.",
+    "Rises and falls in straight lines.",
+    "Rises, then snaps back down.",
+    "Falls, then snaps back up.",
+    "Jumps between two values, like a trill.",
+    "A new random value on every cycle.",
+];
+const LFO_SHAPES: [(Wave, &str); 6] = [
+    (Wave::Sine, "Sine"),
+    (Wave::Triangle, "Triangle"),
+    (Wave::RampUp, "Ramp up"),
+    (Wave::RampDown, "Ramp down"),
+    (Wave::Square, "Square"),
+    (Wave::Random, "Sample & hold"),
+];
+/// One kit LFO's parameters and the name its rate knob paints.
+struct Lfo<'a> {
+    label: &'static str,
+    rate_id: &'static str,
+    shape_id: &'static str,
+    sync_id: &'static str,
+    rate: &'a FloatParam,
+    shape: &'a dyn binding::ErasedParam,
+    sync: &'a BoolParam,
+}
+
+/// LFO `index`, from zero. **The knob carries the LFO's number** ("Rate 1" — the card already says
+/// *LFOs*): a name box is
+/// `NAME_LINES` tall whatever the name does, so the number costs no height.
+fn lfo(params: &MxmDrumMachineParams, index: usize) -> Lfo<'_> {
+    match index {
+        0 => Lfo {
+            label: "Rate 1",
+            rate_id: "lfo1_rate",
+            shape_id: "lfo1_shape",
+            sync_id: "lfo1_sync",
+            rate: &params.lfo1_rate,
+            shape: &params.lfo1_shape,
+            sync: &params.lfo1_sync,
+        },
+        1 => Lfo {
+            label: "Rate 2",
+            rate_id: "lfo2_rate",
+            shape_id: "lfo2_shape",
+            sync_id: "lfo2_sync",
+            rate: &params.lfo2_rate,
+            shape: &params.lfo2_shape,
+            sync: &params.lfo2_sync,
+        },
+        _ => Lfo {
+            label: "Rate 3",
+            rate_id: "lfo3_rate",
+            shape_id: "lfo3_shape",
+            sync_id: "lfo3_sync",
+            rate: &params.lfo3_rate,
+            shape: &params.lfo3_shape,
+            sync: &params.lfo3_sync,
+        },
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Routes: four slots a drum (mxm-model-drums' scheme), shown as rows under the knob each moves. The
+// rows are derived from parameter values alone, so a preset decides the panel. The collection's
+// route stack (`mxm_modulation_params::ui`) draws one fixed pair per source; a route here is a slot
+// any source and target can take, so this draws the same rows over its own parameters, as
+// model-drums' editor does.
+// ---------------------------------------------------------------------------------------------
+
+/// The route slots, 0-based, that move `target`: aimed at it with a source on.
+fn routes_on(p: &SlotParams, target: RouteTarget) -> Vec<usize> {
+    let all = p.routes.all();
+    (0..ROUTES)
+        .filter(|&r| all[r].source.value() != SourceChoice::Off && all[r].target() == target)
+        .collect()
+}
+
+/// The route slot adding a source to `target` takes: a free one already aimed at it first (a
+/// source removed from this knob, so adding one back keeps its depth), else the first free one. A
+/// slot is free when its source or its target is Off.
+fn free_route(p: &SlotParams, target: RouteTarget) -> Option<usize> {
+    let all = p.routes.all();
+    let free = |r: usize| !all[r].in_use();
+    (0..ROUTES)
+        .find(|&r| free(r) && all[r].target() == target)
+        .or_else(|| (0..ROUTES).find(|&r| free(r)))
+}
+
+/// **`‹ modulate ›`'s stop for the keyboard cursor**: not a parameter, it acts on one (the free
+/// route it takes), so it has a key of its own, named for its slot and target
+/// (`mxm_ui::navigation::at`), as the slots' names and models have. MENU opens its list, ↑ ↓ and
+/// Enter pick; VALUE and an arrow take the first source.
+fn modulate_key(slot: usize, target: RouteTarget) -> String {
+    format!("slot {} modulate {}", slot + 1, target.index())
+}
+
+/// The sources `axis`'s add menu offers on `model`'s panel: none on a control the model does not
+/// show — a route already there is drawn but never offered more — and otherwise [`offered`].
+fn offered_on(p: &SlotParams, axis: Axis, model: ModelId) -> Vec<SourceChoice> {
+    if axis.shown(model) {
+        offered(p, axis.target())
+    } else {
+        Vec::new()
+    }
+}
+
+/// The sources the add menu offers on `target`: those not already moving it, while a slot is free.
+fn offered(p: &SlotParams, target: RouteTarget) -> Vec<SourceChoice> {
+    if free_route(p, target).is_none() {
+        return Vec::new();
+    }
+    let all = p.routes.all();
+    let on: Vec<SourceChoice> = routes_on(p, target)
+        .into_iter()
+        .map(|r| all[r].source.value())
+        .collect();
+    SourceChoice::ALL
+        .into_iter()
+        .filter(|s| !on.contains(s))
+        .collect()
+}
+
+/// Adds `source` to `target` in one gesture: the free slot's source and target, and its amount to
+/// zero unless the slot already aimed there.
+fn add_route(p: &SlotParams, target: RouteTarget, source: SourceChoice, setter: &ParamSetter<'_>) {
+    let Some(r) = free_route(p, target) else {
+        return;
+    };
+    let route = p.routes.all()[r];
+    let mut edits: Vec<(&dyn binding::ErasedParam, f32)> = vec![
+        (&route.source, route.source.preview_normalized(source)),
+        (
+            &route.target,
+            route.target.preview_normalized(target.index() as i32),
+        ),
+    ];
+    if route.target() != target {
+        edits.push((&route.amount, route.amount.preview_normalized(0.0)));
+    }
+    set_together(setter, &edits);
+}
+
+/// What [`route_stack`] occupies, without drawing it: at its narrowest the widest row any source
+/// could draw, or the target's line; its height as the patch stands. The collection's own stack's
+/// rule (`mxm_modulation_params::ui::stack_size`), over this plugin's route slots.
+fn stack_size(ui: &Ui, panel: &str, p: &SlotParams, axis: Axis, model: ModelId) -> egui::Vec2 {
+    let target = axis.target();
+    let spacing = ui.spacing().item_spacing;
+    let inset = 2.0 * mxm_ui::tree::GROUP_INSET;
+    let amount: &dyn binding::ErasedParam = &p.routes.route1.amount;
+    let widest = control::widest_value(|n| amount.format(n as f32));
+    let row = |source: SourceChoice| {
+        let slider = control::slider_size(ui, source.name(), true, &widest);
+        egui::Vec2::new(
+            slider.x.max(mxm_modulation_params::ui::TRACK_MIN) + spacing.x + control::REMOVE_SIZE,
+            slider.y.max(control::REMOVE_SIZE),
+        )
+    };
+    let line = control::selector_size(ui, panel, &["modulate"]);
+    let widest_row = SourceChoice::ALL
+        .iter()
+        .map(|s| row(*s).x)
+        .fold(0.0, f32::max);
+    let width = (widest_row.max(line.x) + inset).max(line.x);
+    let all = p.routes.all();
+    let rows: Vec<f32> = routes_on(p, target)
+        .into_iter()
+        .map(|r| row(all[r].source.value()).y)
+        .collect();
+    let height = if !rows.is_empty() {
+        inset + line.y + SPACE_2 + rows.iter().sum::<f32>() + SPACE_2 * (rows.len() - 1) as f32
+    } else if !offered_on(p, axis, model).is_empty() {
+        line.y
+    } else {
+        0.0
+    };
+    egui::Vec2::new(width, height)
+}
+
+/// One knob's routes: its line offering `‹ modulate ›`, and a row for each route that moves it.
+fn route_stack(
+    ui: &mut Ui,
+    tokens: &Tokens,
+    p: &SlotParams,
+    slot: usize,
+    axis: Axis,
+    setter: &ParamSetter<'_>,
+    entries: &mut HashMap<&'static str, Option<String>>,
+) {
+    let model = p.model_id();
+    let on = routes_on(p, axis.target());
+    let offered = offered_on(p, axis, model);
+    if !on.is_empty() {
+        mxm_ui::shell::group(ui, tokens, |ui| {
+            target_line(ui, tokens, p, slot, axis, &offered, setter);
+            for r in on {
+                route_row(ui, tokens, p, slot, r, axis, setter, entries);
+            }
+        });
+    } else if !offered.is_empty() {
+        target_line(ui, tokens, p, slot, axis, &offered, setter);
+    }
+}
+
+/// The knob's line: its routes' name — the knob's own — and `‹ modulate ›` offering the sources it
+/// can still take. Over a control the model does not show, the line says it is unused and offers
+/// nothing.
+fn target_line(
+    ui: &mut Ui,
+    tokens: &Tokens,
+    p: &SlotParams,
+    slot: usize,
+    axis: Axis,
+    offered: &[SourceChoice],
+    setter: &ParamSetter<'_>,
+) {
+    let model = p.model_id();
+    let name = axis.stack_label(model);
+    if offered.is_empty() {
+        ui.horizontal(|ui| {
+            ui.set_min_height(MIN_TARGET);
+            let label = ui.label(egui::RichText::new(&name).color(tokens.text_primary));
+            if !axis.shown(model) {
+                label.on_hover_text(format!(
+                    "This drum has no {}, so these routes move nothing. Remove them to free their slots.",
+                    axis.name(model)
+                ));
+            }
+        });
+        return;
+    }
+    let labels: Vec<&str> = std::iter::once("modulate")
+        .chain(offered.iter().map(|s| s.name()))
+        .collect();
+    let mut chosen = 0usize;
+    let description = format!("Add a modulation source to {name}");
+    let changed = mxm_ui::navigation::at(ui, &modulate_key(slot, axis.target()), |ui| {
+        control::selector(
+            ui,
+            tokens,
+            &name,
+            &labels,
+            &mut chosen,
+            None,
+            Some(0),
+            &description,
+        )
+    });
+    if changed && chosen > 0 {
+        add_route(p, axis.target(), offered[chosen - 1], setter);
+    }
+}
+
+/// One route: its amount, painted as its source and named in full, with a remove beside it that
+/// switches the source off — one write, the depth kept.
+#[allow(clippy::too_many_arguments)]
+fn route_row(
+    ui: &mut Ui,
+    tokens: &Tokens,
+    p: &SlotParams,
+    slot: usize,
+    r: usize,
+    axis: Axis,
+    setter: &ParamSetter<'_>,
+    entries: &mut HashMap<&'static str, Option<String>>,
+) {
+    let route: &RouteParams = p.routes.all()[r];
+    let ids = slot_ids(slot);
+    let model = p.model_id();
+    let source = route.source.value().name();
+    // Named as its knob is: Level, not the standard's Amplitude; a snare's Snappy, not Noise.
+    let target = axis.name(model);
+    let amount: &dyn binding::ErasedParam = &route.amount;
+    let name = format!("{target} from {source}");
+    let text = amount.text();
+    let description = if axis.shown(model) {
+        format!("How much {source} moves {target}. Signed: below the centre inverts it.")
+    } else {
+        format!("This drum has no {target}, so {source} moves nothing here.")
+    };
+    let (fine_up, fine_down, coarse_up, coarse_down) = amount.stepping();
+    let view = ParamView {
+        name: &name,
+        label: source,
+        text: &text,
+        widest: "",
+        description: &description,
+        default: f64::from(amount.default_normalised()),
+        bipolar: true,
+        read_only: false,
+        modulation: f64::from(amount.modulation()),
+        marked: amount.modulation() != 0.0,
+        steps: Steps {
+            fine_up,
+            fine_down,
+            coarse_up,
+            coarse_down,
+        },
+        next: None,
+        quiet_label: true,
+    };
+    let mut normalised = f64::from(amount.normalised());
+    let entry = entries.entry(ids[at::amount(r)]).or_default();
+    let mut removed = false;
+    let outcome = ui
+        .horizontal(|ui| {
+            // The remove's width is reserved before the slider takes the rest.
+            let gap = ui.spacing().item_spacing.x;
+            let track = (ui.available_width() - control::REMOVE_SIZE - gap)
+                .max(mxm_modulation_params::ui::TRACK_MIN);
+            let out = ui
+                .scope(|ui| {
+                    ui.set_max_width(track);
+                    mxm_ui::navigation::at(ui, ids[at::amount(r)], |ui| {
+                        control::slider(
+                            ui,
+                            tokens,
+                            &view,
+                            &mut normalised,
+                            track,
+                            entry,
+                            Wheel::FocusOrModifier,
+                        )
+                    })
+                })
+                .inner;
+            // Bottom-aligned onto the slider's track, as the collection's route rows are.
+            let height = ui.min_rect().height().max(control::REMOVE_SIZE);
+            ui.allocate_ui_with_layout(
+                egui::Vec2::new(control::REMOVE_SIZE, height),
+                egui::Layout::bottom_up(egui::Align::Center),
+                |ui| {
+                    mxm_ui::navigation::at(ui, ids[at::source(r)], |ui| {
+                        if control::remove_mark(
+                            ui,
+                            tokens,
+                            control::REMOVE_SIZE,
+                            true,
+                            &format!("Remove {source} from {target}"),
+                            binding::ErasedParam::modulation(&route.source) != 0.0,
+                            "The depth stays, so adding the source back restores it.",
+                        ) {
+                            set_together(
+                                setter,
+                                &[(
+                                    &route.source as &dyn binding::ErasedParam,
+                                    route.source.preview_normalized(SourceChoice::Off),
+                                )],
+                            );
+                            removed = true;
+                        }
+                    });
+                },
+            );
+            out
+        })
+        .inner;
+    if removed {
+        return;
+    }
+    if outcome.gesture_started {
+        amount.begin(setter);
+    }
+    if outcome.changed {
+        amount.set(setter, normalised as f32);
+    }
+    if outcome.gesture_ended {
+        amount.end(setter);
+    }
+}
+
+/// What the selected model sounds like, in a line — a model selector's hover text (the owner,
+/// 2026-09-27: no help text on the panel, and hover text written for the player, never the
+/// circuit's vocabulary).
+fn explanation(model: ModelId) -> &'static str {
+    match model {
+        ModelId::DEEP_BRIDGE_KICK => "A deep, resonant kick that keeps ringing when struck again.",
+        ModelId::TWIN_MODE_SNARE => "A two-tone snare with a noisy rattle.",
+        ModelId::LOW_FALLING_TOM => "A tom that falls in pitch, with a soft noisy tail.",
+        ModelId::LOW_FALLING_CONGA
+        | ModelId::MID_FALLING_TOM
+        | ModelId::MID_FALLING_CONGA
+        | ModelId::HIGH_FALLING_TOM
+        | ModelId::HIGH_FALLING_CONGA => "A resonant drum that falls in pitch.",
+        ModelId::LAYERED_SHORT_RIM => "A short, clipped rimshot.",
+        ModelId::PURE_HIGH_CLAVE => "A high, short clave click.",
+        ModelId::BRIGHT_SHORT_MARACA => "A bright, short shaker.",
+        ModelId::TRIPLE_PULSE_CLAP => "A handclap: a quick burst of claps and a roomy tail.",
+        ModelId::TWIN_SQUARE_COWBELL => "A two-tone cowbell with an abrupt decay.",
+        ModelId::THREE_PATH_CYMBAL => "A metallic cymbal with a long, layered decay.",
+        ModelId::SIX_SQUARE_CLOSED_HAT => "A bright, short closed hi-hat.",
+        ModelId::SIX_SQUARE_OPEN_HAT => "A bright open hi-hat with a long ring.",
+        ModelId::RESET_PUNCH_KICK => "A punchy kick that falls in pitch, with a noisy attack.",
+        ModelId::RESET_TWIN_SNARE => "A snappy snare with a bright, noisy crack.",
+        ModelId::LOW_RESET_TRIAD_TOM
+        | ModelId::MID_RESET_TRIAD_TOM
+        | ModelId::HIGH_RESET_TRIAD_TOM => "A tom that falls in pitch, with a noisy attack.",
+        ModelId::TRIPLE_RESONATOR_RIM => "A short, clipped rimshot with a filtered edge.",
+        ModelId::FOUR_CELL_CLAP => "A handclap with a four-part attack and a roomy tail.",
+        ModelId::SIX_BIT_CLOSED_HAT | ModelId::SIX_BIT_OPEN_HAT => {
+            "A gritty, lo-fi hi-hat; tuning it changes its length."
+        }
+        ModelId::SIX_BIT_CRASH | ModelId::SIX_BIT_RIDE => {
+            "A gritty, lo-fi cymbal; tuning it changes its length."
+        }
+        ModelId::ECONOMY_62_KICK | ModelId::ECONOMY_BODY_SNARE | ModelId::ECONOMY_SHORT_RIM => {
+            "A small, simple drum-machine voice."
+        }
+        ModelId::INDUCTOR_NOISE_HAT => "A metallic, noisy hi-hat.",
+        id if (32..=94).contains(&id.raw()) => "A drum-machine percussion voice.",
+        ModelId::OFF => "This slot is silent.",
+        _ => "This model is not available in this version.",
+    }
+}
+
+/// What a slot's model selector calls a model id: its public label, or what it is when it
+/// has none.
+fn model_name(model: ModelId) -> String {
+    available(model).map_or_else(
+        || {
+            if model == ModelId::OFF {
+                "Legacy Off".to_owned()
+            } else {
+                format!("Unavailable {}", model.raw())
+            }
+        },
+        |spec| spec.label.to_owned(),
+    )
+}
+
+fn model_selector_ids(
+    current: ModelId,
+    models: &[mxm_drum_machine_dsp::model::ModelSpec],
+) -> (Vec<ModelId>, usize) {
+    let mut ids: Vec<_> = models.iter().map(|spec| spec.id).collect();
+    let selected = models.iter().position(|spec| spec.id == current);
+    if let Some(selected) = selected {
+        (ids, selected)
+    } else {
+        ids.push(current);
+        let selected = ids.len() - 1;
+        (ids, selected)
+    }
+}
+
+fn preview_patch(params: &SlotParams) -> SlotPatch {
+    use crate::params::control;
+    let read = |k: usize| quantize_preview(params.controls.get(k).value());
+    SlotPatch {
+        model: params.model_id(),
+        pitch_semitones: read(control::TUNE),
+        pitch_envelope: read(control::PITCH_ENV),
+        pitch_decay: read(control::PITCH_DECAY),
+        decay: read(control::DECAY),
+        attack: read(control::ATTACK),
+        tone: read(control::TONE),
+        body: read(control::BODY),
+        noise: read(control::NOISE),
+        noise_decay: read(control::NOISE_DECAY),
+        character: read(control::CHARACTER),
+        dynamics: read(control::DYNAMICS),
+        level: 1.0,
+        pan: 0.0,
+        // A preview renders one slot alone, so nothing can choke it.
+        choke_group: 0,
+    }
+}
+
+fn quantize_preview(value: f32) -> f32 {
+    if value.is_finite() {
+        (value * 64.0).round() / 64.0
+    } else {
+        0.0
+    }
+}
+
+fn preview_signature(patch: SlotPatch) -> u64 {
+    let mut signature = 0xcbf2_9ce4_8422_2325_u64 ^ u64::from(patch.model.raw());
+    for value in [
+        patch.pitch_semitones,
+        patch.pitch_envelope,
+        patch.pitch_decay,
+        patch.decay,
+        patch.attack,
+        patch.tone,
+        patch.body,
+        patch.noise,
+        patch.noise_decay,
+        patch.character,
+        patch.dynamics,
+    ] {
+        signature ^= u64::from(value.to_bits());
+        signature = signature.wrapping_mul(0x100_0000_01b3);
+    }
+    signature
+}
+
+fn render_sound_preview(patch: SlotPatch, signature: u64) -> shell_kit::Trace {
+    let mut patches = [SlotPatch::default(); SLOT_COUNT];
+    patches[0] = patch;
+    let mut engine = Engine::new();
+    engine.set_sample_rate(shell_kit::TRACE_RATE);
+    engine.prepare(&patches);
+    let mut triggers = TriggerGroup::new();
+    triggers.push(0, 0.82);
+    engine.trigger_group(&patches, triggers);
+    shell_kit::Trace::render(signature, || {
+        let frame = engine.process(&patches);
+        0.5 * (frame[0] + frame[1])
+    })
+}
+
+/// Which shaping axes the selected slot can actually use, including while frozen.
+///
+/// The model's own capabilities, narrowed by Resample: a frozen slot plays a recording, so only
+/// the three axes that mean something over a buffer keep working — Tune as a playback rate, Decay
+/// as a shortening envelope (plan §4.7) and Soft hits, the velocity curve the buffer is played at
+/// (`mxm_drum_machine_dsp::velocity`). Everything else holds still until the mode is switched off.
+/// *Until 2026-10-07 Soft hits (then Dynamics) drew disabled while frozen, though the frozen hit
+/// read it.*
+///
+/// **Narrowing the same mask the model already uses is deliberate**: a frozen control is one the
+/// slot cannot use for now, so it stays on the panel, disabled — the collection's treatment for a
+/// control that cannot be used. A control the model's code never reads is another thing: it has no
+/// knob at all (`controls`, since 2026-10-07; until then it, too, was drawn disabled).
+fn shaping_capabilities(params: &MxmDrumMachineParams, slot: usize) -> Capabilities {
+    let capabilities = params.slots[slot].model_id().capabilities();
+    if !params.resample.value() {
+        return capabilities;
+    }
+    Capabilities {
+        pitch: capabilities.pitch,
+        decay: capabilities.decay,
+        pitch_envelope: false,
+        pitch_decay: false,
+        attack: false,
+        tone: false,
+        body: false,
+        noise: false,
+        noise_decay: false,
+        character: false,
+        dynamics: capabilities.dynamics,
+    }
+}
+
+/// Where the whole kit leaves, read from the sixteen per-slot Output settings.
+///
+/// **Derived, never stored** (plan revision 42): a stored mode would need an `Auto` value in every
+/// per-slot selector, changing a frozen parameter's range. The row therefore shows whichever
+/// pattern the settings already form, and neither cell when they form none.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum KitOutputs {
+    /// Every slot on main `L+R`.
+    Main = 0,
+    /// Slot N on individual output N, for every slot.
+    Own = 1,
+    /// Anything else, such as two hats sharing one output.
+    Mixed = 2,
+}
+
+impl KitOutputs {
+    fn of(params: &MxmDrumMachineParams) -> Self {
+        let outputs = params.slots.iter().map(|slot| slot.output.value());
+        if outputs.clone().all(|output| output == 0) {
+            Self::Main
+        } else if outputs.zip(1..).all(|(output, own)| output == own) {
+            Self::Own
+        } else {
+            Self::Mixed
+        }
+    }
+}
+
+/// Routes every slot at once: to its own output (`own`), or back to main `L+R`.
+///
+/// One balanced edit of the sixteen existing instance settings through the host parameter path, so
+/// automation, host state and the DSP's tail transfer treat it exactly as sixteen selector edits.
+fn route_every_slot(params: &MxmDrumMachineParams, setter: &ParamSetter<'_>, own: bool) {
+    let edits: Vec<(&dyn binding::ErasedParam, f32)> = params
+        .slots
+        .iter()
+        .zip(1..)
+        .map(|(slot, number)| {
+            let target = if own { number } else { 0 };
+            let param: &dyn binding::ErasedParam = &slot.output;
+            (param, slot.output.preview_normalized(target))
+        })
+        .collect();
+    set_together(setter, &edits);
+}
+
+/// The kit-wide output row, under the selected slot's own Output selector: one gesture instead of
+/// sixteen, for the multi-out session a host such as Bitwig then builds with its own chains.
+fn kit_outputs_row(
+    ui: &mut Ui,
+    tokens: &Tokens,
+    params: &MxmDrumMachineParams,
+    setter: &ParamSetter<'_>,
+) {
+    let current = KitOutputs::of(params);
+    let mut selected = current as usize;
+    let changed = mxm_ui::navigation::at(ui, KIT_OUTPUTS_ID, |ui| {
+        mxm_ui::control::segmented(
+            ui,
+            tokens,
+            KIT_OUTPUTS_LABEL,
+            &KIT_OUTPUT_OPTIONS,
+            &mut selected,
+            None,
+            None,
+            // Neither is lit when the slots go to different places.
+            &[
+                "Every slot plays through the main stereo output.",
+                "Each slot plays through its own output, for mixing drums separately.",
+            ],
+        )
+    });
+    if changed && selected != current as usize {
+        route_every_slot(params, setter, selected == KitOutputs::Own as usize);
+    }
+}
+
+fn tokens_for(ui: &Ui) -> Tokens {
+    if ui.visuals().dark_mode {
+        mxm_ui::DARK
+    } else {
+        mxm_ui::LIGHT
+    }
+}
+
+/// The paging items as the editor computes them for slot 1 at Init, from a context set up as an
+/// editor's is — three passes in, so the weighted font cuts are bound — for tests, which have no
+/// editor `Ui` to hand.
+#[cfg(test)]
+pub(crate) fn test_items() -> Vec<mxm_ui::paging::Item<'static>> {
+    items_in(&MxmDrumMachineParams::default(), 0)
+}
+
+/// [`page_items`] for `params` with `slot` selected, in a scratch editor context.
+#[cfg(test)]
+pub(crate) fn items_in(
+    params: &MxmDrumMachineParams,
+    slot: usize,
+) -> Vec<mxm_ui::paging::Item<'static>> {
+    let ctx = egui::Context::default();
+    mxm_ui::typography::apply(&ctx);
+    mxm_ui::theme::apply(&ctx);
+    let mut items = Vec::new();
+    for _ in 0..3 {
+        let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+            items = page_items(ui, params, slot);
+        });
+        output.textures_delta.clear();
+    }
+    items
+}
+
+/// The cards' floors in paging order, as [`test_items`] computes them.
+#[cfg(test)]
+pub(crate) fn test_floors() -> Vec<f32> {
+    test_items().iter().map(|item| item.card.floor).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use mxm_drum_machine_dsp::model::{AVAILABLE_MODELS, ModelSpec};
+
+    use mxm_plugin_test::keyboard_checks;
+    use mxm_plugin_test::{opening_size, paging_checks};
+
+    /// What this editor keeps behind a disclosure, opened so the checks see it.
+    const REVEAL: fn(&egui::Context) = |_| {};
+
+    /// Drives `panel` with throwaway editor state, which the paging and keyboard checks each run
+    /// many times over.
+    fn drive<'a>(
+        params: &'a MxmDrumMachineParams,
+        telemetry: &'a Telemetry,
+        setter: &'a ParamSetter<'a>,
+        state: &'a mut (
+            usize,
+            HashMap<&'static str, Option<String>>,
+            PresetUi,
+            mxm_ui::navigation::State,
+        ),
+    ) -> impl FnMut(&mut Ui) + 'a {
+        move |ui| {
+            let (slot, text_entry, presets, nav) = state;
+            // No host here, so no executor: the export button draws disabled, which is the
+            // same state it has whenever Resample is off.
+            panel(
+                ui,
+                params,
+                telemetry,
+                setter,
+                slot,
+                text_entry,
+                presets,
+                nav,
+                None,
+                &|slot| telemetry.signals.request_audition(slot),
+            );
+        }
+    }
+
+    #[test]
+    fn engaging_resample_freezes_every_axis_but_tune_decay_and_soft_hits() {
+        // A frozen slot plays a recording, so only the three axes that mean something over a
+        // buffer stay live: its rate, its length and the velocity curve it is played at. The rest are narrowed into the same mask an unsupported axis uses, which is
+        // what makes them draw disabled rather than merely inert.
+        use nice_plug::params::InternalParamMut;
+        let params = MxmDrumMachineParams::default();
+        // SAFETY: exclusive test ownership; no process or GUI thread exists.
+        unsafe { params.slots[0].model._internal_set_plain_value(1) };
+
+        let live = shaping_capabilities(&params, 0);
+        assert!(
+            live.tone || live.body || live.attack,
+            "a kick shapes something"
+        );
+
+        // SAFETY: as above.
+        unsafe { params.resample._internal_set_plain_value(true) };
+        let frozen = shaping_capabilities(&params, 0);
+        assert_eq!(frozen.pitch, live.pitch, "Tune survives a freeze");
+        assert_eq!(frozen.decay, live.decay, "and so does Decay");
+        assert_eq!(frozen.dynamics, live.dynamics, "and Soft hits");
+        for (name, value) in [
+            ("pitch_envelope", frozen.pitch_envelope),
+            ("pitch_decay", frozen.pitch_decay),
+            ("attack", frozen.attack),
+            ("tone", frozen.tone),
+            ("body", frozen.body),
+            ("noise", frozen.noise),
+            ("noise_decay", frozen.noise_decay),
+            ("character", frozen.character),
+        ] {
+            assert!(!value, "{name} should hold still while frozen");
+        }
+    }
+
+    #[test]
+    fn freezing_only_ever_narrows_what_a_model_can_do() {
+        // Narrowing, not replacing. Across the whole catalogue, a frozen axis must never be
+        // available where the live model does not support it — freezing cannot invent a pitch
+        // law for a noise voice, which is the mistake §3.4 exists to prevent.
+        use nice_plug::params::InternalParamMut;
+        let params = MxmDrumMachineParams::default();
+        for spec in AVAILABLE_MODELS.iter() {
+            // SAFETY: exclusive test ownership; no process or GUI thread exists.
+            unsafe {
+                params.resample._internal_set_plain_value(false);
+                params.slots[0]
+                    .model
+                    ._internal_set_plain_value(i32::from(spec.id.raw()));
+            }
+            let live = shaping_capabilities(&params, 0);
+            // SAFETY: as above.
+            unsafe { params.resample._internal_set_plain_value(true) };
+            let frozen = shaping_capabilities(&params, 0);
+            let pairs = [
+                ("pitch", frozen.pitch, live.pitch),
+                ("decay", frozen.decay, live.decay),
+                ("pitch_envelope", frozen.pitch_envelope, live.pitch_envelope),
+                ("pitch_decay", frozen.pitch_decay, live.pitch_decay),
+                ("attack", frozen.attack, live.attack),
+                ("tone", frozen.tone, live.tone),
+                ("body", frozen.body, live.body),
+                ("noise", frozen.noise, live.noise),
+                ("noise_decay", frozen.noise_decay, live.noise_decay),
+                ("character", frozen.character, live.character),
+                ("dynamics", frozen.dynamics, live.dynamics),
+            ];
+            for (name, frozen, live) in pairs {
+                assert!(
+                    !frozen || live,
+                    "model {} ({}) gained {name} by being frozen",
+                    spec.id.raw(),
+                    spec.label
+                );
+            }
+        }
+    }
+
+    fn editor_state(
+        params: &MxmDrumMachineParams,
+    ) -> (
+        usize,
+        HashMap<&'static str, Option<String>>,
+        PresetUi,
+        mxm_ui::navigation::State,
+    ) {
+        (
+            0,
+            HashMap::new(),
+            PresetUi::at(crate::preset::Library::at(None), params),
+            mxm_ui::navigation::State::default(),
+        )
+    }
+
+    /// **The editor opens at the quarter-4K budget, hugged** — the owner's rule, 2026-09-09.
+    /// `REFERENCE` is a constant, so nothing but this says it is still the size the panel wants.
+    #[test]
+    fn the_opening_size_is_the_budget_hugged() {
+        let params = MxmDrumMachineParams::default();
+        let telemetry = Telemetry::default();
+        let host = RecordingHost::default();
+        let setter = ParamSetter::new(&host);
+        let mut state = editor_state(&params);
+        opening_size::is_the_budget_hugged(
+            egui::vec2(REFERENCE.0 as f32, REFERENCE.1 as f32),
+            &REVEAL,
+            &mut drive(&params, &telemetry, &setter, &mut state),
+        );
+    }
+
+    /// **The app bar holds in the narrowest window**: its `…` menu whole and nothing drawn over
+    /// anything else, from `MINIMUM` up (`opening_size::bar_holds_from_the_minimum`).
+    #[test]
+    fn the_app_bar_holds_in_the_minimum_window() {
+        let params = MxmDrumMachineParams::default();
+        let telemetry = Telemetry::default();
+        let host = RecordingHost::default();
+        let setter = ParamSetter::new(&host);
+        let mut state = editor_state(&params);
+        opening_size::bar_holds_from_the_minimum(
+            egui::vec2(MINIMUM.0 as f32, MINIMUM.1 as f32),
+            &mut drive(&params, &telemetry, &setter, &mut state),
+        );
+    }
+
+    /// **At the bar's last step Resample and Export samples are rows of its `…` menu** (the owner,
+    /// 2026-09-26), and choosing Resample there is one bracketed write, as the toggle's is: in the
+    /// minimum window the pair is not on the bar, the menu lists both, Export is disabled while
+    /// Resample is off, and choosing Resample engages the mode.
+    #[test]
+    fn in_the_minimum_window_the_pair_is_in_the_menu_and_resample_works_from_it() {
+        use egui_kittest::kittest::{NodeT, Queryable};
+
+        let params = MxmDrumMachineParams::default();
+        let telemetry = Telemetry::default();
+        let host = RecordingHost::default();
+        let setter = ParamSetter::new(&host);
+        let mut state = editor_state(&params);
+        let mut panel = drive(&params, &telemetry, &setter, &mut state);
+        let fonts = std::cell::Cell::new(false);
+        let mut harness = egui_kittest::Harness::builder()
+            .with_size(egui::vec2(MINIMUM.0 as f32, MINIMUM.1 as f32))
+            .build_ui(|ui| {
+                if !fonts.replace(true) {
+                    mxm_ui::typography::apply(ui.ctx());
+                    mxm_ui::theme::apply(ui.ctx());
+                }
+                // kittest frames an app with an 8-point margin; a host gives the editor its window
+                // edge to edge, and the minimum is measured that way.
+                let screen = ui.ctx().content_rect();
+                ui.scope_builder(egui::UiBuilder::new().max_rect(screen), |ui| panel(ui));
+            });
+        harness.run_steps(4);
+        assert!(
+            harness.query_by_label(shell_editor::EXPORT_LABEL).is_none(),
+            "the pair is not on the bar in the minimum window"
+        );
+        harness.get_by_label("…").click();
+        harness.run_steps(2);
+        assert!(
+            harness
+                .get_by_label(shell_editor::EXPORT_LABEL)
+                .accesskit_node()
+                .is_disabled(),
+            "Export samples is listed, and disabled while Resample is off"
+        );
+        harness.get_by_label("Resample").click();
+        harness.run_steps(2);
+        assert!(params.resample.value(), "choosing Resample engages it");
+        assert_eq!(
+            host.calls()
+                .iter()
+                .map(|(call, _)| *call)
+                .collect::<Vec<_>>(),
+            [Call::Begin, Call::Set, Call::End],
+            "one bracketed write, as the toggle's"
+        );
+    }
+
+    /// Every card reachable on some page, at both sizes and both scales, with nothing painted
+    /// outside its viewport. A word-presence check cannot see a control pushed off-screen.
+    #[test]
+    fn every_dynamic_page_fits_and_every_card_is_reachable() {
+        let params = MxmDrumMachineParams::default();
+        let telemetry = Telemetry::default();
+        let host = RecordingHost::default();
+        let setter = ParamSetter::new(&host);
+        let mut state = editor_state(&params);
+        paging_checks::verify(
+            &test_items(),
+            &[
+                egui::vec2(REFERENCE.0 as f32, REFERENCE.1 as f32),
+                egui::vec2(MINIMUM.0 as f32, MINIMUM.1 as f32),
+                // Between the two, because that is where the owner found a bad layout on
+                // 2026-09-22 and neither end had covered it.
+                egui::vec2(717.0, 562.0),
+                egui::vec2(900.0, 700.0),
+                egui::vec2(1280.0, 800.0),
+            ],
+            drive(&params, &telemetry, &setter, &mut state),
+        );
+    }
+
+    /// The advertised minimum has to be one the widest card actually fits in, measured from the
+    /// pager rather than derived from the same constants the layout uses. The arithmetic version of
+    /// this check agreed with itself while the widest card was 32 pt too wide for the window.
+    #[test]
+    fn the_widest_card_fits_the_pager_viewport_at_the_advertised_minimum() {
+        let params = MxmDrumMachineParams::default();
+        let telemetry = Telemetry::default();
+        let host = RecordingHost::default();
+        let setter = ParamSetter::new(&host);
+        let mut state = editor_state(&params);
+        let mut panel = drive(&params, &telemetry, &setter, &mut state);
+
+        let widest = test_floors().into_iter().fold(0.0_f32, f32::max);
+
+        let context = egui::Context::default();
+        mxm_ui::typography::apply(&context);
+        mxm_ui::theme::apply(&context);
+        context.all_styles_mut(|style| style.animation_time = 0.0);
+        let size = egui::vec2(MINIMUM.0 as f32, MINIMUM.1 as f32);
+        for _ in 0..4 {
+            let mut output = context.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)),
+                    ..Default::default()
+                },
+                &mut panel,
+            );
+            output.textures_delta.clear();
+        }
+        let report = mxm_ui::paging::editor::report(&context).expect("a paged panel");
+        assert!(
+            report.viewport.width() >= widest,
+            "the minimum window {size:?} gives the pager a {} pt viewport, but the widest card              needs {widest} pt",
+            report.viewport.width()
+        );
+    }
+
+    /// Card geometry: laid out together, no two cards may sit on top of each other.
+    #[test]
+    fn no_two_cards_overlap_when_they_are_all_laid_out() {
+        let params = MxmDrumMachineParams::default();
+        let telemetry = Telemetry::default();
+        let host = RecordingHost::default();
+        let setter = ParamSetter::new(&host);
+        let mut state = editor_state(&params);
+        let mut panel = drive(&params, &telemetry, &setter, &mut state);
+
+        // Tall enough to lay every card out at once; the paging check covers the real sizes.
+        let canvas = egui::vec2(REFERENCE.0 as f32, 6_000.0);
+        let context = egui::Context::default();
+        mxm_ui::typography::apply(&context);
+        mxm_ui::theme::apply(&context);
+        context.all_styles_mut(|style| style.animation_time = 0.0);
+        for _ in 0..3 {
+            let mut output = context.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, canvas)),
+                    ..Default::default()
+                },
+                &mut panel,
+            );
+            output.textures_delta.clear();
+        }
+
+        let rects = paging_checks::all_rects(&context, TITLES.len());
+        for (first, a) in rects.iter().enumerate() {
+            for (second, b) in rects.iter().enumerate().skip(first + 1) {
+                let shared = a.intersect(*b);
+                assert!(
+                    shared.width() <= 0.5 || shared.height() <= 0.5,
+                    "cards {first} and {second} overlap over {shared:?}"
+                );
+            }
+        }
+    }
+
+    /// Geometry, which neither a word-presence check nor a card-rectangle check can see: this
+    /// reads what egui actually painted. A label or control squeezed past the edge still
+    /// contributes its words, and still sits inside a card whose own rectangle fits.
+    ///
+    /// Run at both supported sizes and both scales, with every route present so the densest page
+    /// this editor can produce is the one under test.
+    #[test]
+    fn nothing_paints_outside_the_viewport_at_any_supported_size() {
+        let params = MxmDrumMachineParams::default();
+        present_every_route(&params);
+        let telemetry = Telemetry::default();
+        let host = RecordingHost::default();
+        let setter = ParamSetter::new(&host);
+        let items = test_items();
+
+        for physical in [
+            egui::vec2(REFERENCE.0 as f32, REFERENCE.1 as f32),
+            egui::vec2(MINIMUM.0 as f32, MINIMUM.1 as f32),
+        ] {
+            for scale in [1.0, 2.0] {
+                let size = physical / scale;
+                let mut state = editor_state(&params);
+                let mut panel = drive(&params, &telemetry, &setter, &mut state);
+                let context = egui::Context::default();
+                context.set_pixels_per_point(scale);
+                mxm_ui::typography::apply(&context);
+                mxm_ui::theme::apply(&context);
+                context.all_styles_mut(|style| style.animation_time = 0.0);
+                let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, size);
+
+                for item in &items {
+                    mxm_ui::paging::editor::request_card(&context, item.key);
+                    let mut last = None;
+                    for _ in 0..4 {
+                        let mut output = context.run_ui(
+                            egui::RawInput {
+                                screen_rect: Some(screen),
+                                ..Default::default()
+                            },
+                            &mut panel,
+                        );
+                        output.textures_delta.clear();
+                        last = Some(output.shapes);
+                    }
+                    // egui clips everything to the window, so "did anything land outside" is
+                    // answered by construction and says nothing. What a squeezed layout actually
+                    // produces is **text cut off by its own clip rectangle**: the galley is laid
+                    // out wider than the space it was given and the tail is chopped rather than
+                    // wrapped or shortened. That is what this looks for, which is why it runs with
+                    // every route present, at the minimum size and at 2x.
+                    let report = mxm_ui::paging::editor::report(&context).expect("a plan");
+                    for clipped in last.into_iter().flatten() {
+                        let egui::Shape::Text(text) = &clipped.shape else {
+                            continue;
+                        };
+                        let painted = text.visual_bounding_rect();
+                        if !painted.is_positive() {
+                            continue;
+                        }
+                        let visible = painted.intersect(clipped.clip_rect);
+                        let lost = painted.width() - visible.width().max(0.0);
+                        // The app bar is excluded, and deliberately so rather than to make this
+                        // pass. It carries variable-length text — the preset name — which has to
+                        // truncate somewhere, so "no text is ever clipped" is not a law that holds
+                        // there. Inside a card it is: a card's labels are authored and a clipped
+                        // one means the layout squeezed it.
+                        //
+                        // Excluding it did hide two things, found on 2026-09-20 and belonging to
+                        // mxm-kit's `crates/ui` rather than to this plugin, which is where the fix
+                        // and its own review go: at the minimum window
+                        // `mxm_ui::shell::zoom_control` paints its readout from a negative x,
+                        // losing ~9 pt off the left edge at every width tried, and the preset name
+                        // loses ~33 pt. The first is a positioning bug, not truncation.
+                        let in_the_app_bar = clipped.clip_rect.height() < 64.0;
+                        // A page holding a card wider than the window scrolls (the pager's
+                        // overflow page: the Kit card's 4 × 4 at 2x of the minimum), and its
+                        // viewport cuts whatever straddles its edge: scrolled, not squeezed. Only
+                        // that much is excused; a cut inside the viewport is still a squeeze.
+                        let scrolled = if report.scrolling {
+                            painted.width() - painted.intersect(report.viewport).width().max(0.0)
+                        } else {
+                            0.0
+                        };
+                        assert!(
+                            lost - scrolled <= 1.0 || in_the_app_bar,
+                            "card {:?} at {physical:?} x{scale}: {lost:.1} pt of {:?} is clipped away",
+                            item.card.title,
+                            text.galley.text()
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    /// The rollout's own failure mode: a control whose `navigation::at` scope was forgotten paints
+    /// exactly as before and is simply unreachable from the keyboard. Nothing else would say so.
+    #[test]
+    fn the_keyboard_cursor_reaches_and_operates_every_parameter() {
+        let params = MxmDrumMachineParams::default();
+        let telemetry = Telemetry::default();
+        let recorder = Arc::new(keyboard_checks::Recorder::default());
+        let setter = ParamSetter::new(recorder.as_ref());
+        let mut state = editor_state(&params);
+        let owned = keyboard_reachable_ids(&params);
+        let reachable: Vec<&str> = owned.iter().map(String::as_str).collect();
+        // The cursor opens on slot 1's name, which is no parameter: the edit is proved on its Mute.
+        keyboard_checks::the_cursor_reaches_and_operates_from(
+            egui::vec2(REFERENCE.0 as f32, REFERENCE.1 as f32),
+            &test_items(),
+            keyboard_checks::Coverage::Within(&reachable),
+            slot_ids(0)[at::MUTE],
+            &REVEAL,
+            &recorder,
+            &mut drive(&params, &telemetry, &setter, &mut state),
+        );
+    }
+
+    /// The cursor must reach every **slot**, not merely register nothing unexpected. This editor
+    /// paints one slot at a time, so a single session only ever sees slot 1: a missing
+    /// `navigation::at` scope on slots 2–16 is invisible to it. Each knob's routes are painted with
+    /// the card that owns the knob, so walking all cards for every slot covers every route.
+    ///
+    /// A route row is painted only for a route in use, and Init has none: every slot's four routes
+    /// are put to work below, so each one's amount and remove are part of this check.
+    #[test]
+    fn the_keyboard_cursor_reaches_every_slot_and_every_route() {
+        let params = MxmDrumMachineParams::default();
+        let telemetry = Telemetry::default();
+        let recorder = Arc::new(keyboard_checks::Recorder::default());
+        let setter = ParamSetter::new(recorder.as_ref());
+        let items = test_items();
+        present_every_route(&params);
+
+        let walk = |slot: usize, found: &mut std::collections::HashSet<String>| {
+            let mut state = editor_state(&params);
+            state.0 = slot;
+            let mut panel = drive(&params, &telemetry, &setter, &mut state);
+            let session =
+                keyboard_checks::Session::new(egui::vec2(REFERENCE.0 as f32, REFERENCE.1 as f32));
+            for item in &items {
+                mxm_ui::paging::editor::request_card(session.context(), item.key);
+                REVEAL(session.context());
+                session.settle(&mut panel);
+                found.extend(session.registered());
+            }
+        };
+
+        let mut found = std::collections::HashSet::new();
+        for slot in 0..SLOT_COUNT {
+            walk(slot, &mut found);
+        }
+
+        // Everything the editor owns, route cells included.
+        let expected = keyboard_reachable_ids(&params);
+        let missing: Vec<&String> = expected.iter().filter(|id| !found.contains(*id)).collect();
+        assert!(
+            missing.is_empty(),
+            "these are drawn but never join the keyboard cursor's registry, so the cursor cannot              reach them: {missing:?}"
+        );
+        let owned = keyboard_reachable_ids(&params);
+        let unknown: Vec<&String> = found.iter().filter(|id| !owned.contains(id)).collect();
+        assert!(
+            unknown.is_empty(),
+            "the registry names {unknown:?}, which are neither parameters of this plugin nor its \
+             slots' names"
+        );
+    }
+
+    /// Sets route `r` of `slot` to `source` on `target` at `amount`.
+    fn route(
+        params: &MxmDrumMachineParams,
+        slot: usize,
+        r: usize,
+        source: SourceChoice,
+        target: RouteTarget,
+        amount: f32,
+    ) {
+        use nice_plug::params::InternalParamMut;
+        let route = params.slots[slot].routes.all()[r];
+        // SAFETY: exclusive test ownership; no process or GUI thread exists.
+        unsafe {
+            route.source._internal_set_plain_value(source);
+            route
+                .target
+                ._internal_set_plain_value(target.index() as i32);
+            route.amount._internal_set_plain_value(amount);
+        }
+    }
+
+    /// Every slot's four routes on four knobs of four cards — Tune, Body, Decay, Level — at full
+    /// negative depth, the widest reading a row shows, so every route control is painted.
+    fn present_every_route(params: &MxmDrumMachineParams) {
+        let knobs = [Axis::TUNE, Axis::BODY, Axis::DECAY, Axis::Level];
+        for slot in 0..SLOT_COUNT {
+            for (r, axis) in knobs.into_iter().enumerate() {
+                route(params, slot, r, SourceChoice::ALL[r], axis.target(), -1.0);
+            }
+        }
+    }
+
+    /// Every id the editor may register from the keyboard: this plugin's parameters but the ones no
+    /// control draws — a route's target, which is the knob its row sits under and is written by
+    /// adding the route, and each slot's controls its model does not show (12–20 on every model) —
+    /// plus the kit-wide output row, which carries a cursor scope without storing anything of its
+    /// own and writes the sixteen `output_*` settings.
+    fn keyboard_reachable_ids(params: &MxmDrumMachineParams) -> Vec<String> {
+        use mxm_preset::Instrument;
+        let unshown: Vec<&str> = (0..SLOT_COUNT)
+            .flat_map(|slot| {
+                let model = params.slots[slot].model_id();
+                (1..=CONTROLS)
+                    .filter(move |&k| !Axis::Control(k as u8).shown(model))
+                    .map(move |k| slot_ids(slot)[at::control(k)])
+            })
+            .collect();
+        let hidden =
+            |id: &str| id.starts_with("route") && id.contains("_target_") || unshown.contains(&id);
+        let mut ids: Vec<String> = params
+            .parameters()
+            .into_iter()
+            .map(|(id, _)| id)
+            .filter(|id| !hidden(id))
+            .map(str::to_owned)
+            .collect();
+        ids.push(KIT_OUTPUTS_ID.to_owned());
+        // Each slot's name box and waveform: not parameters, but in the cursor's reach.
+        ids.extend(SLOT_NAME_KEYS.iter().map(|key| (*key).to_owned()));
+        ids.extend(SLOT_WAVE_KEYS.iter().map(|key| (*key).to_owned()));
+        // Each `‹ modulate ›` that offers a source: not a parameter either.
+        for (slot, p) in params.slots.iter().enumerate() {
+            let model = p.model_id();
+            let axes = (1..=CONTROLS)
+                .map(|k| Axis::Control(k as u8))
+                .chain([Axis::Level, Axis::Pan]);
+            for axis in axes {
+                if !offered_on(p, axis, model).is_empty() {
+                    ids.push(modulate_key(slot, axis.target()));
+                }
+            }
+        }
+        ids
+    }
+
+    /// **A route is added from the keyboard**: the cursor on a knob's `‹ modulate ›`, MENU opens its
+    /// list, ↓ and Enter pick its first source, and the free route is written in one bracketed
+    /// gesture, as a click on the row would write it.
+    #[test]
+    fn a_route_is_added_from_the_keyboard() {
+        use egui_kittest::kittest::Queryable;
+
+        let params = MxmDrumMachineParams::default();
+        let telemetry = Telemetry::default();
+        let host = RecordingHost::default();
+        let setter = ParamSetter::new(&host);
+        let mut state = editor_state(&params);
+        let mut panel = drive(&params, &telemetry, &setter, &mut state);
+        let fonts = std::cell::Cell::new(false);
+        let mut harness = egui_kittest::Harness::builder()
+            .with_size(egui::vec2(REFERENCE.0 as f32, REFERENCE.1 as f32))
+            .build_ui(|ui| {
+                if !fonts.replace(true) {
+                    mxm_ui::typography::apply(ui.ctx());
+                    mxm_ui::theme::apply(ui.ctx());
+                }
+                let screen = ui.ctx().content_rect();
+                ui.scope_builder(egui::UiBuilder::new().max_rect(screen), |ui| panel(ui));
+            });
+        harness.run_steps(4);
+        let first = offered(&params.slots[0], RouteTarget::Level)[0];
+        harness
+            .get(
+                egui_kittest::kittest::By::new()
+                    .label("Level: modulate")
+                    .role(egui::accesskit::Role::ComboBox),
+            )
+            .focus();
+        harness.run_steps(2);
+        harness.key_press(keyboard_checks::key_of(keyboard_checks::MENU));
+        harness.run_steps(3);
+        harness.key_press(egui::Key::ArrowDown);
+        harness.run_steps(2);
+        harness.key_press(egui::Key::Enter);
+        harness.run_steps(3);
+        let route = params.slots[0].routes.all()[0];
+        assert_eq!(route.source.value(), first);
+        assert_eq!(
+            RouteTarget::from_index(route.target.value() as usize),
+            RouteTarget::Level
+        );
+        let calls: Vec<Call> = host.calls().into_iter().map(|(call, _)| call).collect();
+        let opened = calls.iter().filter(|c| **c == Call::Begin).count();
+        assert!(opened > 0, "the add is written");
+        assert_eq!(
+            calls.iter().position(|c| *c != Call::Begin),
+            Some(opened),
+            "every write opened before the first value: {calls:?}"
+        );
+        assert_eq!(calls.iter().filter(|c| **c == Call::End).count(), opened);
+    }
+
+    /// A click on a slot's waveform, or OPEN with the cursor on it, selects the slot and strikes
+    /// it, to hear it while editing (the owner, 2026-10-26, moved to the waveform 2026-11-28); OPEN
+    /// on a knob still types its value and strikes nothing. Pressing jobs, as the language does.
+    #[test]
+    fn a_click_or_open_on_a_slots_waveform_selects_and_strikes_it() {
+        use keyboard_checks::{Job, key_of, press};
+        let params = MxmDrumMachineParams::default();
+        let telemetry = Telemetry::default();
+        let recorder = Arc::new(keyboard_checks::Recorder::default());
+        let setter = ParamSetter::new(recorder.as_ref());
+        let mut state = editor_state(&params);
+        let mut panel = drive(&params, &telemetry, &setter, &mut state);
+        let session =
+            keyboard_checks::Session::new(egui::vec2(REFERENCE.0 as f32, REFERENCE.1 as f32));
+        let none = egui::Modifiers::NONE;
+        let open = key_of(Job::from_name("open").unwrap());
+        session.settle(&mut panel);
+        let spot = |key: &str| {
+            mxm_ui::navigation::spots(session.context())
+                .into_iter()
+                .find(|spot| spot.key == key)
+                .unwrap_or_else(|| panic!("{key} is on the opening page"))
+        };
+        fn click(
+            session: &keyboard_checks::Session,
+            panel: &mut impl FnMut(&mut Ui),
+            at: egui::Pos2,
+        ) {
+            let button = |pressed| egui::Event::PointerButton {
+                pos: at,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: egui::Modifiers::NONE,
+            };
+            session.frame(panel, vec![egui::Event::PointerMoved(at), button(true)]);
+            session.frame(panel, vec![button(false)]);
+            session.frame(panel, Vec::new());
+        }
+
+        click(&session, &mut panel, spot(SLOT_WAVE_KEYS[2]).rect.center());
+        assert_eq!(
+            telemetry.signals.take_audition(),
+            1 << 2,
+            "a click strikes slot 3"
+        );
+
+        // The click put the cursor on the waveform; OPEN strikes it again.
+        session.frame(&mut panel, press(open, none));
+        session.frame(&mut panel, Vec::new());
+        assert_eq!(
+            telemetry.signals.take_audition(),
+            1 << 2,
+            "OPEN strikes slot 3"
+        );
+        drop(panel);
+        assert_eq!(state.0, 2, "and selects it");
+
+        // On a knob, OPEN types the value, as everywhere: nothing is struck.
+        let mut panel = drive(&params, &telemetry, &setter, &mut state);
+        session.settle(&mut panel);
+        let controls = &slot_ids(2)[at::control(1)..=at::control(CONTROLS)];
+        let knob = mxm_ui::navigation::spots(session.context())
+            .into_iter()
+            .find(|spot| controls.contains(&spot.key.as_str()))
+            .expect("one of slot 3's knobs is on the opening page");
+        click(&session, &mut panel, knob.rect.center());
+        session.frame(&mut panel, press(open, none));
+        session.frame(&mut panel, Vec::new());
+        assert_eq!(
+            telemetry.signals.take_audition(),
+            0,
+            "OPEN on a knob strikes nothing"
+        );
+    }
+
+    /// OPEN on a slot's name box types a name over the one it is given; Enter keeps it. BACK
+    /// cancels one, and an empty one gives the slot its name back. Pressing jobs, as the language
+    /// does, with the cursor put on the box as a click puts it.
+    #[test]
+    fn open_on_a_slots_name_types_a_name_and_back_cancels_one() {
+        use keyboard_checks::{Job, key_of, press};
+        let params = MxmDrumMachineParams::default();
+        let telemetry = Telemetry::default();
+        let recorder = Arc::new(keyboard_checks::Recorder::default());
+        let setter = ParamSetter::new(recorder.as_ref());
+        let mut state = editor_state(&params);
+        let mut panel = drive(&params, &telemetry, &setter, &mut state);
+        let session =
+            keyboard_checks::Session::new(egui::vec2(REFERENCE.0 as f32, REFERENCE.1 as f32));
+        let none = egui::Modifiers::NONE;
+        let open = key_of(Job::from_name("open").unwrap());
+        let back = key_of(Job::Back);
+        // The registry is the last frame's, so the box is looked for once the frames settle.
+        fn to_the_box(session: &keyboard_checks::Session, panel: &mut impl FnMut(&mut Ui)) {
+            session.settle(panel);
+            let none = egui::Modifiers::NONE;
+            let spot = mxm_ui::navigation::spots(session.context())
+                .into_iter()
+                .find(|spot| spot.key == SLOT_NAME_KEYS[0])
+                .expect("slot 1's name box is on the opening page");
+            let at = spot.rect.center();
+            let button = |pressed| egui::Event::PointerButton {
+                pos: at,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: none,
+            };
+            session.frame(panel, vec![egui::Event::PointerMoved(at), button(true)]);
+            session.frame(panel, vec![button(false)]);
+            session.frame(panel, Vec::new());
+        }
+        let typed = |text: &str| vec![egui::Event::Text(text.to_owned())];
+
+        to_the_box(&session, &mut panel);
+        session.frame(&mut panel, press(open, none));
+        session.frame(&mut panel, Vec::new());
+        session.frame(&mut panel, typed("subkick"));
+        session.frame(&mut panel, press(egui::Key::Enter, none));
+        session.frame(&mut panel, Vec::new());
+        assert_eq!(params.slot_names.read().unwrap()[0], "subkick");
+
+        to_the_box(&session, &mut panel);
+        session.frame(&mut panel, press(open, none));
+        session.frame(&mut panel, Vec::new());
+        session.frame(&mut panel, typed("crack"));
+        session.frame(&mut panel, press(back, none));
+        session.frame(&mut panel, Vec::new());
+        assert_eq!(
+            params.slot_names.read().unwrap()[0],
+            "subkick",
+            "BACK keeps nothing"
+        );
+
+        to_the_box(&session, &mut panel);
+        session.frame(&mut panel, press(open, none));
+        session.frame(&mut panel, Vec::new());
+        session.frame(&mut panel, press(egui::Key::Backspace, none));
+        session.frame(&mut panel, press(egui::Key::Enter, none));
+        session.frame(&mut panel, Vec::new());
+        assert_eq!(
+            crate::slot_names::shown(&params)[0].as_deref(),
+            Some("bd1"),
+            "emptied, it is called what it is again"
+        );
+    }
+
+    /// Adding a source to a knob takes the first free route in one bracketed gesture — its source,
+    /// its target and its depth at zero — and a knob that already had the slot keeps its depth.
+    #[test]
+    fn adding_a_route_takes_the_first_free_slot_in_one_gesture() {
+        use nice_plug::params::InternalParamMut;
+        let params = MxmDrumMachineParams::default();
+        // Route 1 busy on Level; routes 2–4 free.
+        route(&params, 0, 0, SourceChoice::Lfo1, RouteTarget::Level, 0.5);
+        let p = &params.slots[0];
+        // A leftover depth in route 2, aimed elsewhere, is not inherited.
+        // SAFETY: exclusive test ownership.
+        unsafe { p.routes.route2.amount._internal_set_plain_value(0.7) };
+        let host = RecordingHost::default();
+        let setter = ParamSetter::new(&host);
+        let tune = Axis::TUNE.target();
+        add_route(p, tune, SourceChoice::Wheel, &setter);
+        assert_eq!(p.routes.route2.source.value(), SourceChoice::Wheel);
+        assert_eq!(p.routes.route2.target(), tune);
+        assert_eq!(p.routes.route2.amount.value(), 0.0);
+        assert_eq!(routes_on(p, tune), vec![1]);
+        let calls = host.calls();
+        let phase = |call: Call| match call {
+            Call::Begin => 0,
+            Call::Set => 1,
+            Call::End => 2,
+        };
+        assert_eq!(calls.len(), 9, "three writes, each bracketed: {calls:?}");
+        assert!(calls.windows(2).all(|w| phase(w[0].0) <= phase(w[1].0)));
+
+        // Removed and added back, the route keeps its depth.
+        // SAFETY: as above.
+        unsafe {
+            p.routes.route2.amount._internal_set_plain_value(-0.4);
+            p.routes
+                .route2
+                .source
+                ._internal_set_plain_value(SourceChoice::Off);
+        }
+        assert!(routes_on(p, tune).is_empty());
+        add_route(p, tune, SourceChoice::Lfo2, &setter);
+        assert_eq!(p.routes.route2.amount.value(), -0.4);
+        assert_eq!(p.routes.route2.source.value(), SourceChoice::Lfo2);
+    }
+
+    /// With every slot taken, nothing more is offered anywhere; a knob's own sources are never
+    /// offered twice.
+    #[test]
+    fn a_knob_offers_what_it_can_still_take() {
+        let params = MxmDrumMachineParams::default();
+        let p = &params.slots[0];
+        let (tune, decay) = (Axis::TUNE.target(), Axis::DECAY.target());
+        assert_eq!(offered(p, tune).len(), SourceChoice::ALL.len());
+        route(&params, 0, 0, SourceChoice::Lfo1, tune, 0.2);
+        assert!(!offered(p, tune).contains(&SourceChoice::Lfo1));
+        assert!(offered(p, decay).contains(&SourceChoice::Lfo1));
+        for (r, source) in SourceChoice::ALL.iter().enumerate().take(ROUTES).skip(1) {
+            route(&params, 0, r, *source, RouteTarget::Pan, 0.2);
+        }
+        assert!(offered(p, decay).is_empty());
+        assert!(free_route(p, decay).is_none());
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum Call {
+        Begin,
+        Set,
+        End,
+    }
+
+    /// A host that applies each write at once, as a GUI gesture reaches the plugin, and records
+    /// every gesture call in order. A parameter is recorded by its pointer's debug text, because
+    /// the pointer itself is not `Send` and a GUI context must be.
+    #[derive(Default)]
+    struct RecordingHost {
+        calls: std::sync::Mutex<Vec<(Call, String)>>,
+    }
+
+    impl RecordingHost {
+        fn calls(&self) -> Vec<(Call, String)> {
+            self.calls.lock().unwrap().clone()
+        }
+
+        fn record(&self, call: Call, param: nice_plug::params::internals::ParamPtr) {
+            self.calls
+                .lock()
+                .unwrap()
+                .push((call, format!("{param:?}")));
+        }
+    }
+
+    impl nice_plug::context::gui::GuiContextInner for RecordingHost {
+        // A test double has no host to ask for a restart (nice-plug 0.4).
+        fn request_restart(&self) {}
+        fn plugin_api(&self) -> nice_plug::prelude::PluginApi {
+            nice_plug::prelude::PluginApi::Clap
+        }
+
+        unsafe fn raw_begin_set_parameter(&self, param: nice_plug::params::internals::ParamPtr) {
+            self.record(Call::Begin, param);
+        }
+
+        unsafe fn raw_set_parameter_normalized(
+            &self,
+            param: nice_plug::params::internals::ParamPtr,
+            normalized: f32,
+        ) {
+            self.record(Call::Set, param);
+            // SAFETY: the test owns the parameters and no other thread touches them.
+            unsafe {
+                param._internal_set_normalized_value(normalized);
+            }
+        }
+
+        unsafe fn raw_end_set_parameter(&self, param: nice_plug::params::internals::ParamPtr) {
+            self.record(Call::End, param);
+        }
+
+        fn get_state(&self) -> nice_plug::prelude::PluginState {
+            nice_plug::prelude::PluginState {
+                version: String::new(),
+                params: Default::default(),
+                fields: Default::default(),
+            }
+        }
+
+        fn set_state(&self, _state: nice_plug::prelude::PluginState) {}
+    }
+
+    fn with_outputs(outputs: [i32; SLOT_COUNT]) -> MxmDrumMachineParams {
+        use nice_plug::params::InternalParamMut;
+        let params = MxmDrumMachineParams::default();
+        for (slot, output) in params.slots.iter().zip(outputs) {
+            // SAFETY: exclusive test ownership; no process or GUI thread exists.
+            unsafe { slot.output._internal_set_plain_value(output) };
+        }
+        params
+    }
+
+    const MAIN: [i32; SLOT_COUNT] = [0; SLOT_COUNT];
+    const OWN: [i32; SLOT_COUNT] = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16];
+    /// Own outputs except both hats (slots 12 and 13) sharing output 12: the exception the per-slot
+    /// selector exists for.
+    const HATS_SHARED: [i32; SLOT_COUNT] = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 12, 14, 15, 16];
+    const ONE_OFF_MAIN: [i32; SLOT_COUNT] = [0, 0, 3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+
+    #[test]
+    fn kit_outputs_are_read_from_the_sixteen_settings() {
+        assert_eq!(
+            KitOutputs::of(&MxmDrumMachineParams::default()),
+            KitOutputs::Main
+        );
+        assert_eq!(KitOutputs::of(&with_outputs(MAIN)), KitOutputs::Main);
+        assert_eq!(KitOutputs::of(&with_outputs(OWN)), KitOutputs::Own);
+        assert_eq!(
+            KitOutputs::of(&with_outputs(HATS_SHARED)),
+            KitOutputs::Mixed
+        );
+        assert_eq!(
+            KitOutputs::of(&with_outputs(ONE_OFF_MAIN)),
+            KitOutputs::Mixed
+        );
+        // Everything on output 1 is a shared bus, not "own outputs".
+        assert_eq!(
+            KitOutputs::of(&with_outputs([1; SLOT_COUNT])),
+            KitOutputs::Mixed
+        );
+    }
+
+    #[test]
+    fn routing_every_slot_is_one_balanced_edit_of_the_outputs_alone() {
+        use mxm_preset::Instrument;
+        for start in [MAIN, OWN, HATS_SHARED, ONE_OFF_MAIN] {
+            for own in [true, false] {
+                let params = with_outputs(start);
+                let before: Vec<(&str, f32)> = params
+                    .parameters()
+                    .into_iter()
+                    .map(|(id, param)| (id, param.normalised()))
+                    .collect();
+                let host = RecordingHost::default();
+                let setter = ParamSetter::new(&host);
+                route_every_slot(&params, &setter, own);
+
+                let expected = if own { OWN } else { MAIN };
+                for (slot, output) in params.slots.iter().zip(expected) {
+                    assert_eq!(slot.output.value(), output, "{start:?} own={own}");
+                }
+                let kit = if own {
+                    KitOutputs::Own
+                } else {
+                    KitOutputs::Main
+                };
+                assert_eq!(KitOutputs::of(&params), kit);
+                for ((id, was), (_, param)) in before.iter().zip(params.parameters()) {
+                    if !id.starts_with("output_") {
+                        assert_eq!(param.normalised(), *was, "{id} moved");
+                    }
+                }
+
+                // Only the outputs that had to move are written, each exactly once, with every
+                // gesture opened before the first value and closed after the last.
+                let moved: std::collections::HashSet<String> = params
+                    .slots
+                    .iter()
+                    .zip(start.iter().zip(expected))
+                    .filter(|(_, (from, to))| *from != to)
+                    .map(|(slot, _)| format!("{:?}", slot.output.as_ptr()))
+                    .collect();
+                let calls = host.calls();
+                for call in [Call::Begin, Call::Set, Call::End] {
+                    let touched: Vec<&String> = calls
+                        .iter()
+                        .filter(|(kind, _)| *kind == call)
+                        .map(|(_, param)| param)
+                        .collect();
+                    assert_eq!(touched.len(), moved.len(), "{call:?} count");
+                    assert!(touched.iter().all(|param| moved.contains(*param)));
+                }
+                let phase = |call: Call| match call {
+                    Call::Begin => 0,
+                    Call::Set => 1,
+                    Call::End => 2,
+                };
+                assert!(
+                    calls
+                        .windows(2)
+                        .all(|pair| phase(pair[0].0) <= phase(pair[1].0)),
+                    "a value was set outside its open gesture: {calls:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn routing_every_slot_leaves_a_loaded_kit_clean() {
+        let params = MxmDrumMachineParams::default();
+        mxm_preset::mark_loaded(&params, "Kit", mxm_preset::Origin::Factory);
+        let host = RecordingHost::default();
+        let setter = ParamSetter::new(&host);
+        route_every_slot(&params, &setter, true);
+        assert_eq!(KitOutputs::of(&params), KitOutputs::Own);
+        assert!(!mxm_preset::loaded(&params).is_modified());
+        route_every_slot(&params, &setter, false);
+        assert!(!mxm_preset::loaded(&params).is_modified());
+    }
+
+    /// **Init's sixteen model names read whole** in a cell at its narrowest: the cut ("…") is for
+    /// the longest names alone. Where a cell's controls stand is the shell's
+    /// (`mxm_drum_shell::kit`, `a_cell_holds_its_controls_whole_and_apart_at_its_narrowest`).
+    #[test]
+    fn inits_model_names_read_whole_in_their_cells() {
+        let ctx = egui::Context::default();
+        mxm_ui::typography::apply(&ctx);
+        for _ in 0..3 {
+            let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+                let rect = egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(shell_kit::cell_width(ui), shell_kit::cell_height()),
+                );
+                let row = shell_kit::places(ui, rect).model;
+                let params = MxmDrumMachineParams::default();
+                for slot in &params.slots {
+                    let name = model_name(slot.model_id());
+                    let whole = mxm_ui::control::selector_sublabel_cut_size(ui, &[&name]).x;
+                    assert!(whole <= row.width(), "{name} is cut at Init");
+                }
+            });
+            output.textures_delta.clear();
+        }
+    }
+
+    #[test]
+    fn appending_a_sparse_model_preserves_old_cells_and_steps_only_available_ids() {
+        let mut fixture = AVAILABLE_MODELS.to_vec();
+        fixture.push(ModelSpec {
+            id: ModelId::new(77),
+            label: "Fixture metal",
+            group: "Metal banks",
+            kind: mxm_drum_machine_dsp::model::Kind::Cymbal,
+        });
+        let (before, selected_before) = model_selector_ids(ModelId::new(94), &AVAILABLE_MODELS);
+        let (after, selected_after) = model_selector_ids(ModelId::new(94), &fixture);
+        assert_eq!(selected_before, selected_after);
+        assert_eq!(&after[..before.len()], before);
+        assert_eq!(after[selected_after + 1], ModelId::new(77));
+        assert_ne!(after[selected_after + 1], ModelId::new(2));
+        assert_eq!(
+            ModelId::new(94).normalised(),
+            f32::from(ModelId::new(94).raw()) / 255.0
+        );
+    }
+
+    #[test]
+    fn an_unavailable_current_id_is_visible_but_not_an_alias() {
+        let current = ModelId::new(200);
+        let (ids, selected) = model_selector_ids(current, &AVAILABLE_MODELS);
+        assert_eq!(ids[selected], current);
+        assert_eq!(selected, AVAILABLE_MODELS.len());
+        assert_eq!(
+            current.implemented(),
+            mxm_drum_machine_dsp::model::ImplementedModel::Off
+        );
+    }
+
+    #[test]
+    fn sound_previews_are_finite_actual_model_traces() {
+        let render = |model| {
+            let patch = SlotPatch {
+                model,
+                ..SlotPatch::default()
+            };
+            render_sound_preview(patch, preview_signature(patch))
+        };
+        let kick = render(ModelId::DEEP_BRIDGE_KICK);
+        let ride = render(ModelId::SIX_BIT_RIDE);
+        for sample in kick
+            .low
+            .iter()
+            .chain(&kick.high)
+            .chain(&ride.low)
+            .chain(&ride.high)
+        {
+            assert!(sample.is_finite() && (-1.0..=1.0).contains(sample));
+        }
+        let difference: f32 = kick
+            .low
+            .iter()
+            .chain(&kick.high)
+            .zip(ride.low.iter().chain(&ride.high))
+            .map(|(kick, ride)| (kick - ride).abs())
+            .sum();
+        assert!(difference > 1.0, "different DSP models reused one trace");
+    }
+
+    use mxm_plugin_test::tree_checks;
+
+    /// Runs the layout tree's checks (plans/plan-layout-tree.md §4.3, `tree_checks::card`) over
+    /// `cards` with `slot` selected: each card's computed floor holds its content with nothing
+    /// painted outside the card, its content floor is exact, the height its tree states is the height
+    /// it draws, and every leaf stays in the room it was given.
+    ///
+    /// A slot's model selector keeps its search under its widget id, and a search must survive
+    /// choosing another slot. So each cell's `Ui`, which its selector's id is made from, is the
+    /// same whichever slot the card was built for.
+    #[test]
+    fn each_slots_model_selector_keeps_its_id_whichever_slot_is_selected() {
+        let params = MxmDrumMachineParams::default();
+        let ctx = egui::Context::default();
+        let mut ids = Vec::new();
+        for selected in [0, SLOT_COUNT - 1] {
+            let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+                let tree = card(ui, KIT, &params, selected);
+                let mut cells = Vec::new();
+                mxm_ui::tree::show(ui, &mxm_ui::LIGHT, &tree, |ui, leaf, _| {
+                    if let Leaf::Slot(slot) = leaf {
+                        cells.push((*slot, ui.id()));
+                    }
+                });
+                ids.push(cells);
+            });
+            output.textures_delta.clear();
+        }
+        assert_eq!(
+            ids[0].len(),
+            SLOT_COUNT,
+            "the Kit card draws every slot's cell"
+        );
+        assert_eq!(
+            ids[0], ids[1],
+            "a cell's id follows its slot, not the selection"
+        );
+    }
+
+    /// The Kit card is checked twice: at its floor, where the usability minimum binds, and again
+    /// at its content floor, a cell a line, so the width a cell states is held to what it paints
+    /// even though the editor never draws the card that narrow.
+    fn check_cards(state: &str, params: &MxmDrumMachineParams, slot: usize, cards: &[usize]) {
+        let host = RecordingHost::default();
+        let setter = ParamSetter::new(&host);
+        let floors: Vec<f32> = items_in(params, slot)
+            .iter()
+            .map(|item| item.card.floor)
+            .collect();
+        let checks = cards.iter().flat_map(|&index| {
+            let content = (index == KIT).then(|| content_floor(params, slot, index));
+            std::iter::once((index, floors[index])).chain(content.map(|floor| (index, floor)))
+        });
+        for (index, floor) in checks {
+            let mut selected = slot;
+            let mut entries = HashMap::new();
+            let mut live = Live {
+                params,
+                setter: &setter,
+                selected_slot: &mut selected,
+                entries: &mut entries,
+                // Half-lit, so every cell paints its flash too.
+                peaks: [0.5; SLOT_COUNT],
+                text_editing: false,
+                // A tempo, so a synced rate reads its division — the widest reading it has.
+                tempo: Some(120.0),
+                audition: &|_| {},
+            };
+            tree_checks::card(
+                &|_| {},
+                state,
+                TITLES[index],
+                floor,
+                &|ui| card(ui, index, params, slot),
+                &mut |ui, leaf, rect| paint(ui, &mxm_ui::LIGHT, leaf, rect, &mut live),
+            );
+        }
+    }
+
+    /// Card `index`'s content floor alone — its tree's narrowest and the card's chrome, with no
+    /// usability minimum — in a scratch editor context.
+    fn content_floor(params: &MxmDrumMachineParams, slot: usize, index: usize) -> f32 {
+        let ctx = egui::Context::default();
+        mxm_ui::typography::apply(&ctx);
+        mxm_ui::theme::apply(&ctx);
+        let mut floor = 0.0;
+        for _ in 0..3 {
+            let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+                let body = mxm_ui::shell::body_ui(ui);
+                floor = mxm_ui::tree::card_floor(
+                    &body,
+                    TITLES[index],
+                    &card(&body, index, params, slot),
+                );
+            });
+            output.textures_delta.clear();
+        }
+        floor
+    }
+
+    /// Every card, in every state that changes what it holds, passes the layout tree's checks.
+    ///
+    /// This editor's structural-state matrix: Init; every route slot in use at full negative depth,
+    /// where a reading carries its sign and every digit — the widest text a row can show — and all
+    /// four on one knob; Resample engaged, which disables every axis but Tune, Decay and Soft hits; every LFO
+    /// synced, reading musical divisions; the last slot selected; and every model's cards
+    /// (`every_models_cards_pass_the_tree_checks`). Slot activity is forced on.
+    #[test]
+    fn every_card_passes_the_tree_checks_in_every_state() {
+        use nice_plug::params::InternalParamMut;
+        let every = [0, 1, 2, 3, 4, 5];
+        check_cards("init", &MxmDrumMachineParams::default(), 0, &every);
+
+        let revealed = MxmDrumMachineParams::default();
+        present_every_route(&revealed);
+        check_cards("every route present", &revealed, 0, &every);
+
+        let stacked = MxmDrumMachineParams::default();
+        for (r, source) in SourceChoice::ALL.iter().take(ROUTES).enumerate() {
+            route(&stacked, 0, r, *source, Axis::TUNE.target(), -1.0);
+        }
+        check_cards("four routes on Tune", &stacked, 0, &[2]);
+
+        let frozen = MxmDrumMachineParams::default();
+        // SAFETY: exclusive test ownership; no process or GUI thread exists.
+        unsafe { frozen.resample._internal_set_plain_value(true) };
+        check_cards("Resample on", &frozen, 0, &every);
+
+        let synced = MxmDrumMachineParams::default();
+        for sync in [&synced.lfo1_sync, &synced.lfo2_sync, &synced.lfo3_sync] {
+            // SAFETY: as above.
+            unsafe { sync._internal_set_plain_value(true) };
+        }
+        check_cards("every LFO synced", &synced, 0, &[1]);
+
+        check_cards(
+            "slot 16 selected",
+            &MxmDrumMachineParams::default(),
+            SLOT_COUNT - 1,
+            &every,
+        );
+    }
+
+    /// The model half of the matrix, apart so the two halves run side by side. What a model changes
+    /// in a card is which knobs its shaping cards show and under what names (`controls`), and — for
+    /// a legacy Off or an unavailable id — an entry added to its slot's model selector and the
+    /// name in its cell. Its description is the selector's hover text, which changes no card. So:
+    /// each shaping card once for every different set of knobs and names a model gives it, and Off
+    /// and an unavailable id with the Kit card.
+    #[test]
+    fn every_models_cards_pass_the_tree_checks() {
+        use nice_plug::params::InternalParamMut;
+        let selected = |model: ModelId| {
+            let params = MxmDrumMachineParams::default();
+            // SAFETY: exclusive test ownership; no process or GUI thread exists.
+            unsafe {
+                params.slots[0]
+                    .model
+                    ._internal_set_plain_value(i32::from(model.raw()));
+            }
+            params
+        };
+        let state = |model: ModelId| format!("{} selected", model_name(model));
+        let mut seen = std::collections::HashSet::new();
+        for spec in AVAILABLE_MODELS.iter() {
+            for (card, rows) in [(2, EXCITATION), (3, BODY), (4, ENVELOPES_TONE)] {
+                let faces: Vec<(usize, &str)> = rows
+                    .iter()
+                    .flat_map(|row| row.iter())
+                    .filter(|&&k| Axis::Control(k as u8).shown(spec.id))
+                    .map(|&k| (k, Axis::Control(k as u8).name(spec.id)))
+                    .collect();
+                if seen.insert((card, faces)) {
+                    check_cards(&state(spec.id), &selected(spec.id), 0, &[card]);
+                }
+            }
+        }
+        for model in [ModelId::OFF, ModelId::new(200)] {
+            check_cards(&state(model), &selected(model), 0, &[0, 2, 3, 4]);
+        }
+    }
+
+    /// **A route on a control the model does not show is drawn, never dropped**: its rows stand
+    /// under a line naming the control as unused, they can be removed, and nothing more is
+    /// offered there. A kick has no Noise, and no model uses Control 12.
+    #[test]
+    fn a_route_on_a_control_the_model_does_not_show_is_drawn_and_never_offered() {
+        let params = MxmDrumMachineParams::default();
+        let kick = params.slots[0].model_id();
+        let noise = Axis::Control(general::NOISE as u8);
+        let twelve = Axis::Control(12);
+        assert!(!noise.shown(kick) && !twelve.shown(kick));
+        route(&params, 0, 0, SourceChoice::Lfo1, noise.target(), 0.5);
+        route(&params, 0, 1, SourceChoice::Wheel, twelve.target(), -0.25);
+        let p = &params.slots[0];
+        assert!(offered_on(p, noise, kick).is_empty());
+        assert!(!offered_on(p, Axis::TUNE, kick).is_empty());
+        assert_eq!(noise.stack_label(kick), "Noise (unused)");
+        assert_eq!(twelve.stack_label(kick), "Control 12 (unused)");
+        check_cards("routes on unshown controls", &params, 0, &[3, 4]);
+
+        // Drawn on the cards, with their amounts and removes reachable.
+        let telemetry = Telemetry::default();
+        let recorder = Arc::new(keyboard_checks::Recorder::default());
+        let setter = ParamSetter::new(recorder.as_ref());
+        let mut state = editor_state(&params);
+        let mut panel = drive(&params, &telemetry, &setter, &mut state);
+        let session =
+            keyboard_checks::Session::new(egui::vec2(REFERENCE.0 as f32, REFERENCE.1 as f32));
+        let mut found = std::collections::HashSet::new();
+        for item in &test_items() {
+            mxm_ui::paging::editor::request_card(session.context(), item.key);
+            session.settle(&mut panel);
+            found.extend(session.registered());
+        }
+        let ids = slot_ids(0);
+        for id in [at::amount(0), at::source(0), at::amount(1), at::source(1)] {
+            assert!(found.contains(ids[id]), "{} is not drawn", ids[id]);
+        }
+        assert!(!found.contains(ids[at::control(general::NOISE)]));
+    }
+
+    /// Every page at the opening size, light and dark, for the owner's review of the layout-tree
+    /// conversion (plans/plan-layout-tree.md §4.3): `target/layout-tree/mxm-drum-machine/<tag>/`,
+    /// where `MXM_PICTURES` names the tag — `before` on the unconverted editor, `after` on the tree.
+    ///
+    /// `MXM_PICTURES=after cargo test -p mxm-drum-machine --lib tree_pictures -- --ignored`
+    #[test]
+    #[ignore = "renders through wgpu; run by hand"]
+    fn tree_pictures() {
+        let tag = std::env::var("MXM_PICTURES").unwrap_or_else(|_| "after".to_owned());
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target/layout-tree/mxm-drum-machine")
+            .join(tag);
+        let params = MxmDrumMachineParams::default();
+        let telemetry = Telemetry::default();
+        let host = RecordingHost::default();
+        let setter = ParamSetter::new(&host);
+        let mut state = editor_state(&params);
+        let mut panel = drive(&params, &telemetry, &setter, &mut state);
+        tree_checks::pictures(
+            &|_| {},
+            egui::vec2(REFERENCE.0 as f32, REFERENCE.1 as f32),
+            &dir,
+            &mut panel,
+        );
+    }
+
+    /// The Kit card and the grid sheets in the room the cards leave, from the minimum window up,
+    /// light and dark, with a kick, a snare and a hat sounding and slot 8 muted — the owner's
+    /// review (2026-11-27 to 2026-11-29). Written below the build's target folder
+    /// (`CARGO_TARGET_DIR`, else the repository's), in `layout-tree/mxm-drum-machine/sheets/`.
+    ///
+    /// `cargo test -p mxm-drum-machine --lib sheet_pictures -- --ignored`
+    #[test]
+    #[ignore = "renders through wgpu; run by hand"]
+    fn sheet_pictures() {
+        use nice_plug::params::InternalParamMut;
+        let target = std::env::var_os("CARGO_TARGET_DIR").map_or_else(
+            || std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target"),
+            std::path::PathBuf::from,
+        );
+        let root = target.join("layout-tree/mxm-drum-machine/sheets");
+        let params = MxmDrumMachineParams::default();
+        // SAFETY: exclusive test ownership; no process or GUI thread exists.
+        unsafe { params.slots[7].mute._internal_set_plain_value(true) };
+        let telemetry = Telemetry::default();
+        let host = RecordingHost::default();
+        let setter = ParamSetter::new(&host);
+        for (width, height) in [
+            REFERENCE,
+            (2560, 1440),
+            (3840, 2160),
+            (1100, 1300),
+            (MINIMUM.0, 900),
+        ] {
+            let mut state = editor_state(&params);
+            let mut panel = drive(&params, &telemetry, &setter, &mut state);
+            // A peak is taken each frame, so each frame hears the hits again.
+            let mut sounding = |ui: &mut Ui| {
+                let mut peaks = [0.0; SLOT_COUNT];
+                peaks[0] = 0.9;
+                peaks[1] = 0.6;
+                peaks[10] = 0.4;
+                telemetry.publish_slot_peaks(peaks);
+                panel(ui);
+            };
+            tree_checks::pictures(
+                &|ctx| kit::warm(ctx, &params),
+                egui::vec2(width as f32, height as f32),
+                &root.join(format!("{width}x{height}")),
+                &mut sounding,
+            );
+        }
+    }
+
+    #[test]
+    fn sound_preview_signature_tracks_shaping_controls() {
+        let reference = SlotPatch {
+            model: ModelId::DEEP_BRIDGE_KICK,
+            ..SlotPatch::default()
+        };
+        let longer = SlotPatch {
+            decay: 0.5,
+            ..reference
+        };
+        let tuned = SlotPatch {
+            pitch_semitones: 6.0,
+            ..reference
+        };
+        assert_ne!(preview_signature(reference), preview_signature(longer));
+        assert_ne!(preview_signature(reference), preview_signature(tuned));
+        let reference = render_sound_preview(reference, preview_signature(reference));
+        let longer = render_sound_preview(longer, preview_signature(longer));
+        let tuned = render_sound_preview(tuned, preview_signature(tuned));
+        assert_ne!(reference.high, longer.high);
+        assert_ne!(
+            &reference.high[..shell_kit::ATTACK_BINS],
+            &tuned.high[..shell_kit::ATTACK_BINS]
+        );
+    }
+}
