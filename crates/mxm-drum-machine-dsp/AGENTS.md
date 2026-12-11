@@ -6,8 +6,7 @@ Parent: [`../../AGENTS.md`](../../AGENTS.md)
 
 The framework-free DSP and permanent model catalogue for `mxm-drum-machine`: sixteen retriggerable
 slots, machine-shared source state, circuit families, deterministic event dispatch and bounded
-main-plus-individual rendering. The product contract is [`../../docs/briefs/mxm-drum-machine.md`](../../docs/briefs/mxm-drum-machine.md);
-the implementation sequence is `plans/plan-mxm-drum-machine.md` (in the private archive).
+main-plus-individual rendering. The product contract is [`../../docs/briefs/mxm-drum-machine.md`](../../docs/briefs/mxm-drum-machine.md).
 
 The reasoning, measurements and fitting history behind every rule below are in
 [NOTES.md](NOTES.md); read the linked section before changing what a rule governs.

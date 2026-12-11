@@ -180,10 +180,9 @@ pre-alpha (below), so nothing here is permanent until the first release.*
 
 **The owner's rulings**, in order:
 
-1. **2026-09-30** (the archive's `todo.txt`; `plans/plan-mxm-model-drums-plugin-v1.md` revision 5):
-   the drum machine moves to mxm-model-drums' parameter principle — **"the host holds what the
-   panel can show at once"** — with **no migration**: *"There are no saved projects - we are in pre
-   alpha"*.
+1. **2026-09-30**: the drum machine moves to mxm-model-drums' parameter principle — **"the host
+   holds what the panel can show at once"** — with **no migration**: *"There are no saved
+   projects - we are in pre alpha"*.
 2. **2026-10-07: parameter IDs are free to change during pre-alpha**; the permanent-ID freeze
    applies from the first release. For this plugin and until then, that overrides
    `plugins/AGENTS.md`'s *Permanent identifiers* ("a parameter `#[id]` is never changed or
@@ -272,7 +271,7 @@ IDs (§ *The recorded-kit fixture*). The DSP's own `conformance` runs unchanged.
 
 ### Each model's controls (2026-10-07)
 
-**The owner's rulings.** 2026-09-30 (the archive's `todo.txt`): *"Map its named axes onto the seven
+**The owner's rulings.** 2026-09-30: *"Map its named axes onto the seven
 common controls (Tune, Decay, Tone, Attack, Velocity, Pitch drop, Pitch decay), checking each model
 has an honest meaning for each."* 2026-10-07: *"do 1: drum machine"* — honest controls: a model shows
 only the controls that do something for it, under its honest name. And, the same day, on the method:
