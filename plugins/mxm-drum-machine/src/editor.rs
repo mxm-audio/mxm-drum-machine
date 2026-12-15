@@ -19,10 +19,10 @@ use mxm_drum_machine_dsp::SLOT_COUNT;
 use mxm_drum_machine_dsp::engine::{Engine, SlotPatch, TriggerGroup};
 use mxm_drum_machine_dsp::model::{Capabilities, ModelId, available};
 use mxm_ui::control::{self, ParamView, Size, Steps, Wave, Wheel};
-use mxm_ui::space::{MIN_TARGET, SPACE_2, SPACE_3, SPACE_5};
+use mxm_ui::space::{GUTTER, MIN_TARGET, SPACE_2, SPACE_3};
 use mxm_ui::theme::Tokens;
 use mxm_ui::tree::{
-    self, Height, Kind, Node, group, leaf, pad, pad_all, row_gap, stack, stack_gap,
+    self, Height, Kind, Node, below_knob_name, group, leaf, pad, pad_all, row_gap, stack, stack_gap,
 };
 use nice_plug::context::gui::GuiContext;
 use nice_plug::prelude::*;
@@ -35,22 +35,18 @@ use crate::telemetry::Telemetry;
 
 pub use mxm_preset::PresetUi;
 
-/// The opening size: the quarter-4K budget, hugged. MEASURED by
-/// `the_opening_size_is_the_budget_hugged`, which fails with the size it should be — it was
-/// (1600, 850) by hand, which opened 320 px narrower and 124 px taller than the panel wanted; it fell
-/// again on 2026-10-07, when the kick at Init stopped drawing the Noise knobs it does not read, and
-/// grew on 2026-10-14, when each slot's number became its name box, and again on 2026-11-28, when
-/// the slot rows and the Model card became the Kit card's grid.
-const REFERENCE: (u32, u32) = (1750, 1040);
+/// The opening size: the quarter-4K budget, hugged, the largest any model needs. **Measured** by
+/// `the_opening_size_is_the_budget_hugged`, which fails with the size it should be.
+const REFERENCE: (u32, u32) = (1780, 463);
 /// The smallest window this editor advertises: the wider of the widest card with the workspace's
 /// gutters and the app bar at its last compact step, Resample and Export samples in its `…` menu.
-/// The Kit card decides it, its 4 × 4 at 637.75 pt (the owner, 2026-11-28); the bar alone needs
-/// 444, which `the_app_bar_holds_in_the_minimum_window` measures from here up.
-const MINIMUM: (u32, u32) = (670, 320);
+/// The Kit card's 4 × 4 decides it (the owner, 2026-11-28); the bar needs less, which
+/// `the_app_bar_holds_in_the_minimum_window` measures from here up.
+const MINIMUM: (u32, u32) = (684, 320);
 
 /// How much of the minimum window a card actually gets, once the workspace gutters are spent.
 /// A card floor above this cannot fit at the advertised minimum, whatever the window says.
-pub const MINIMUM_CARD_WIDTH: f32 = MINIMUM.0 as f32 - 2.0 * SPACE_5;
+pub const MINIMUM_CARD_WIDTH: f32 = MINIMUM.0 as f32 - 2.0 * GUTTER;
 /// The keyboard cursor's card for the app bar's Master, outside the paging keys 0…5.
 const MASTER_CARD: u64 = 64;
 /// The same, for the app bar's Resample toggle.
@@ -337,7 +333,7 @@ pub fn panel(
         .frame(
             egui::Frame::new()
                 .fill(tokens.canvas)
-                .inner_margin(egui::Margin::same(SPACE_5 as i8)),
+                .inner_margin(egui::Margin::same(GUTTER as i8)),
         )
         .show(ui, |ui| {
             cards(
@@ -824,10 +820,7 @@ fn lfo_row(ui: &Ui, params: &MxmDrumMachineParams, index: usize) -> Node<Leaf> {
                     SPACE_2,
                     vec![
                         // Tempo sync, the collection's quarter note (`plans/plan-tempo-sync-controls.md`).
-                        pad(
-                            mxm_ui::control::name_box_height(ui),
-                            leaf(Leaf::Sync(index), Kind::SyncToggle),
-                        ),
+                        below_knob_name(leaf(Leaf::Sync(index), Kind::SyncToggle)),
                         leaf(
                             Leaf::Shape(index),
                             Kind::Waves {
@@ -1798,20 +1791,32 @@ mod tests {
         )
     }
 
-    /// **The editor opens at the quarter-4K budget, hugged** — the owner's rule, 2026-09-09.
-    /// `REFERENCE` is a constant, so nothing but this says it is still the size the panel wants.
+    /// **The editor opens at the quarter-4K budget, hugged** — the owner's rule, 2026-09-09 —
+    /// **whichever model the selected slot plays**: each draws its own controls, and selecting one
+    /// with more than the window was hugged to would split the cards onto pages.
     #[test]
     fn the_opening_size_is_the_budget_hugged() {
+        use nice_plug::params::InternalParamMut;
         let params = MxmDrumMachineParams::default();
         let telemetry = Telemetry::default();
         let host = RecordingHost::default();
         let setter = ParamSetter::new(&host);
-        let mut state = editor_state(&params);
-        opening_size::is_the_budget_hugged(
-            egui::vec2(REFERENCE.0 as f32, REFERENCE.1 as f32),
-            &REVEAL,
-            &mut drive(&params, &telemetry, &setter, &mut state),
-        );
+        let mut most = egui::Vec2::ZERO;
+        for spec in AVAILABLE_MODELS.iter() {
+            // SAFETY: exclusive test ownership; no process or GUI thread exists.
+            unsafe {
+                params.slots[0]
+                    .model
+                    ._internal_set_plain_value(i32::from(spec.id.raw()))
+            };
+            let mut state = editor_state(&params);
+            let size = opening_size::derive(
+                &REVEAL,
+                &mut drive(&params, &telemetry, &setter, &mut state),
+            );
+            most = most.max(size.expect("the panel plans a page at the budget"));
+        }
+        opening_size::is_hugged_to(egui::vec2(REFERENCE.0 as f32, REFERENCE.1 as f32), most);
     }
 
     /// **The app bar holds in the narrowest window**: its `…` menu whole and nothing drawn over
