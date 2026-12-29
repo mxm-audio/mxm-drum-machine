@@ -37,7 +37,7 @@ pub use mxm_preset::PresetUi;
 
 /// The opening size: the quarter-4K budget, hugged, the largest any model needs. **Measured** by
 /// `the_opening_size_is_the_budget_hugged`, which fails with the size it should be.
-const REFERENCE: (u32, u32) = (1780, 463);
+const REFERENCE: (u32, u32) = (1761, 463);
 /// The smallest window this editor advertises: the wider of the widest card with the workspace's
 /// gutters and the app bar at its last compact step, Resample and Export samples in its `…` menu.
 /// The Kit card's 4 × 4 decides it (the owner, 2026-11-28); the bar needs less, which
@@ -644,13 +644,9 @@ fn card(ui: &Ui, index: usize, params: &MxmDrumMachineParams, slot: usize) -> No
         // §3.1 puts what belongs to the whole instrument rather than to one slot.
         _ => {
             let p = &params.slots[slot];
-            stack(vec![
+            let model = p.model_id();
+            let mut body = vec![
                 knob_row(ui, params, slot, &capabilities, &[Axis::Level, Axis::Pan]),
-                pad(
-                    SPACE_3,
-                    routes_leaf(ui, params, slot, Axis::Level, &capabilities),
-                ),
-                routes_leaf(ui, params, slot, Axis::Pan, &capabilities),
                 pad(
                     SPACE_3,
                     selector_leaf(Leaf::Output(slot), &p.output, &OUTPUT_OPTIONS),
@@ -669,17 +665,32 @@ fn card(ui: &Ui, index: usize, params: &MxmDrumMachineParams, slot: usize) -> No
                     &p.midi_channel,
                     &MIDI_CHANNEL_OPTIONS,
                 ),
-            ])
+            ];
+            for (n, axis) in [Axis::Level, Axis::Pan]
+                .into_iter()
+                .filter(|axis| !routes_on(p, axis.target()).is_empty())
+                .enumerate()
+            {
+                let routes = routes_leaf(ui, params, slot, axis, &capabilities);
+                body.push(if n == 0 { pad(SPACE_3, routes) } else { routes });
+            }
+            let route_floor = [Axis::Level, Axis::Pan]
+                .into_iter()
+                .map(|axis| stack_min_width(ui, &axis.stack_label(model), p))
+                .fold(0.0_f32, f32::max);
+            tree::reserve(stack(body), vec![Node::Space(egui::vec2(route_floor, 0.0))])
         }
     }
 }
 
-/// A shaping card: rows of the knobs the slot's model shows (`rows`, by control number), then —
-/// `SPACE_3` below them — each shown knob's route stack, in the order its knob reads. **A control
-/// the model does not show has no knob**, and its stack is drawn only while a route is still aimed
-/// at it, as are those of `unused` controls: so a route left on a control by a change of model is
-/// seen and can be removed, never kept unseen. A shown control the slot cannot move now (Resample)
-/// is disabled, knob and stack both.
+/// A shaping card: rows of the knobs the slot's model shows (`rows`, by control number), each with
+/// a tucked bare `+` trigger on the knob itself, then — `SPACE_3` below them — each active route
+/// stack, in the order its knob reads. **An unrouted target takes zero vertical space** while the
+/// card reserves the route floor width so adding a route never widens it. **A control the model
+/// does not show has no knob**, and its stack is drawn only while a route is still aimed at it, as
+/// are those of `unused` controls: so a route left on a control by a change of model is seen and
+/// can be removed, never kept unseen. A shown control the slot cannot move now (Resample) is
+/// disabled, knob and stack both.
 fn shaping(
     ui: &Ui,
     params: &MxmDrumMachineParams,
@@ -702,17 +713,33 @@ fn shaping(
         .filter(|axes| !axes.is_empty())
         .map(|axes| knob_row(ui, params, slot, capabilities, &axes))
         .collect();
+    let has_knobs = !body.is_empty();
     let stacks = rows
         .iter()
         .flat_map(|row| row.iter())
         .chain(unused)
         .map(|&k| axis(k))
-        .filter(|axis| axis.shown(model) || !routes_on(p, axis.target()).is_empty());
+        .filter(|axis| !routes_on(p, axis.target()).is_empty());
     for (n, axis) in stacks.enumerate() {
         let routes = routes_leaf(ui, params, slot, axis, capabilities);
-        body.push(if n == 0 { pad(SPACE_3, routes) } else { routes });
+        body.push(if n == 0 && has_knobs {
+            pad(SPACE_3, routes)
+        } else {
+            routes
+        });
     }
-    stack(body)
+    let route_floor = rows
+        .iter()
+        .flat_map(|row| row.iter())
+        .map(|&k| axis(k))
+        .filter(|axis| axis.shown(model))
+        .map(|axis| stack_min_width(ui, &axis.stack_label(model), p))
+        .fold(0.0_f32, f32::max);
+    if route_floor > 0.0 {
+        tree::reserve(stack(body), vec![Node::Space(egui::vec2(route_floor, 0.0))])
+    } else {
+        stack(body)
+    }
 }
 
 /// The collection's knob row (`mxm_ui::tree::knob_row`), an axis the slot cannot move now dimmed in
@@ -761,7 +788,7 @@ fn routes_leaf(
 ) -> Node<Leaf> {
     let p = &params.slots[slot];
     let model = p.model_id();
-    let size = stack_size(ui, &axis.stack_label(model), p, axis, model);
+    let size = stack_size(ui, &axis.stack_label(model), p, axis);
     let stack = leaf(
         Leaf::Routes(slot, axis),
         Kind::Custom {
@@ -934,14 +961,21 @@ fn paint(ui: &mut Ui, tokens: &Tokens, leaf: &Leaf, rect: egui::Rect, live: &mut
                 setter,
             );
         }
-        Leaf::Knob(slot, axis) => axis.bound(params, slot).knob(
-            ui,
-            tokens,
-            setter,
-            Size::Standard,
-            rect.width(),
-            live.entries,
-        ),
+        Leaf::Knob(slot, axis) => {
+            let bound = axis.bound(params, slot);
+            let id = bound.id;
+            bound.knob(
+                ui,
+                tokens,
+                setter,
+                Size::Standard,
+                rect.width(),
+                live.entries,
+            );
+            if live.entries.get(id).and_then(Option::as_ref).is_none() {
+                trigger_on_knob(ui, tokens, rect, &params.slots[slot], slot, axis, setter);
+            }
+        }
         Leaf::Routes(slot, axis) => route_stack(
             ui,
             tokens,
@@ -1078,10 +1112,9 @@ fn free_route(p: &SlotParams, target: RouteTarget) -> Option<usize> {
         .or_else(|| (0..ROUTES).find(|&r| free(r)))
 }
 
-/// **`‹ modulate ›`'s stop for the keyboard cursor**: not a parameter, it acts on one (the free
-/// route it takes), so it has a key of its own, named for its slot and target
-/// (`mxm_ui::navigation::at`), as the slots' names and models have. MENU opens its list, ↑ ↓ and
-/// Enter pick; VALUE and an arrow take the first source.
+/// **`+`'s stop for the keyboard cursor**: not a parameter, it acts on one (the free route it
+/// takes), so it has a key of its own, named for its slot and target (`mxm_ui::navigation::at`),
+/// as the slots' names and models have. OPEN (`Enter`) or MENU opens its list, ↑ ↓ and Enter pick.
 fn modulate_key(slot: usize, target: RouteTarget) -> String {
     format!("slot {} modulate {}", slot + 1, target.index())
 }
@@ -1132,44 +1165,61 @@ fn add_route(p: &SlotParams, target: RouteTarget, source: SourceChoice, setter: 
     set_together(setter, &edits);
 }
 
-/// What [`route_stack`] occupies, without drawing it: at its narrowest the widest row any source
-/// could draw, or the target's line; its height as the patch stands. The collection's own stack's
-/// rule (`mxm_modulation_params::ui::stack_size`), over this plugin's route slots.
-fn stack_size(ui: &Ui, panel: &str, p: &SlotParams, axis: Axis, model: ModelId) -> egui::Vec2 {
-    let target = axis.target();
+fn route_row_size(ui: &Ui, source: SourceChoice, widest: &str) -> egui::Vec2 {
     let spacing = ui.spacing().item_spacing;
+    let slider = control::slider_size(ui, source.name(), true, widest);
+    egui::Vec2::new(
+        slider.x.max(mxm_modulation_params::ui::TRACK_MIN) + spacing.x + control::REMOVE_SIZE,
+        slider.y.max(control::REMOVE_SIZE),
+    )
+}
+
+/// The minimum card width needed to hold a route box for `panel` without widening when the first
+/// route is added.
+fn stack_min_width(ui: &Ui, panel: &str, p: &SlotParams) -> f32 {
     let inset = 2.0 * mxm_ui::tree::GROUP_INSET;
     let amount: &dyn binding::ErasedParam = &p.routes.route1.amount;
     let widest = control::widest_value(|n| amount.format(n as f32));
-    let row = |source: SourceChoice| {
-        let slider = control::slider_size(ui, source.name(), true, &widest);
-        egui::Vec2::new(
-            slider.x.max(mxm_modulation_params::ui::TRACK_MIN) + spacing.x + control::REMOVE_SIZE,
-            slider.y.max(control::REMOVE_SIZE),
+    let title = ui
+        .painter()
+        .layout_no_wrap(
+            panel.to_owned(),
+            egui::TextStyle::Body.resolve(ui.style()),
+            egui::Color32::PLACEHOLDER,
         )
-    };
-    let line = control::selector_size(ui, panel, &["modulate"]);
+        .size()
+        .x;
     let widest_row = SourceChoice::ALL
         .iter()
-        .map(|s| row(*s).x)
+        .map(|s| route_row_size(ui, *s, &widest).x)
         .fold(0.0, f32::max);
-    let width = (widest_row.max(line.x) + inset).max(line.x);
+    widest_row.max(title) + inset
+}
+
+/// What [`route_stack`] occupies, without drawing it: `x` is [`stack_min_width`]; `y` is `0.0`
+/// when nothing is routed and the bordered group (title + rows) when at least one slot is.
+fn stack_size(ui: &Ui, panel: &str, p: &SlotParams, axis: Axis) -> egui::Vec2 {
+    let target = axis.target();
+    let inset = 2.0 * mxm_ui::tree::GROUP_INSET;
+    let amount: &dyn binding::ErasedParam = &p.routes.route1.amount;
+    let widest = control::widest_value(|n| amount.format(n as f32));
+    let width = stack_min_width(ui, panel, p);
     let all = p.routes.all();
     let rows: Vec<f32> = routes_on(p, target)
         .into_iter()
-        .map(|r| row(all[r].source.value()).y)
+        .map(|r| route_row_size(ui, all[r].source.value(), &widest).y)
         .collect();
-    let height = if !rows.is_empty() {
-        inset + line.y + SPACE_2 + rows.iter().sum::<f32>() + SPACE_2 * (rows.len() - 1) as f32
-    } else if !offered_on(p, axis, model).is_empty() {
-        line.y
-    } else {
+    let height = if rows.is_empty() {
         0.0
+    } else {
+        inset + MIN_TARGET + SPACE_2 + rows.iter().sum::<f32>() + SPACE_2 * (rows.len() - 1) as f32
     };
     egui::Vec2::new(width, height)
 }
 
-/// One knob's routes: its line offering `‹ modulate ›`, and a row for each route that moves it.
+/// One knob's active routes: nothing when no slot targets it, and the bordered group (title-only
+/// header + rows) when at least one does. Over a control the model does not show, the header says
+/// it is unused and carries a hover warning.
 fn route_stack(
     ui: &mut Ui,
     tokens: &Tokens,
@@ -1179,36 +1229,13 @@ fn route_stack(
     setter: &ParamSetter<'_>,
     entries: &mut HashMap<&'static str, Option<String>>,
 ) {
-    let model = p.model_id();
     let on = routes_on(p, axis.target());
-    let offered = offered_on(p, axis, model);
-    if !on.is_empty() {
-        mxm_ui::shell::group(ui, tokens, |ui| {
-            target_line(ui, tokens, p, slot, axis, &offered, setter);
-            for r in on {
-                route_row(ui, tokens, p, slot, r, axis, setter, entries);
-            }
-        });
-    } else if !offered.is_empty() {
-        target_line(ui, tokens, p, slot, axis, &offered, setter);
+    if on.is_empty() {
+        return;
     }
-}
-
-/// The knob's line: its routes' name — the knob's own — and `‹ modulate ›` offering the sources it
-/// can still take. Over a control the model does not show, the line says it is unused and offers
-/// nothing.
-fn target_line(
-    ui: &mut Ui,
-    tokens: &Tokens,
-    p: &SlotParams,
-    slot: usize,
-    axis: Axis,
-    offered: &[SourceChoice],
-    setter: &ParamSetter<'_>,
-) {
     let model = p.model_id();
     let name = axis.stack_label(model);
-    if offered.is_empty() {
+    mxm_ui::shell::group(ui, tokens, |ui| {
         ui.horizontal(|ui| {
             ui.set_min_height(MIN_TARGET);
             let label = ui.label(egui::RichText::new(&name).color(tokens.text_primary));
@@ -1219,27 +1246,60 @@ fn target_line(
                 ));
             }
         });
-        return;
-    }
-    let labels: Vec<&str> = std::iter::once("modulate")
-        .chain(offered.iter().map(|s| s.name()))
-        .collect();
-    let mut chosen = 0usize;
-    let description = format!("Add a modulation source to {name}");
-    let changed = mxm_ui::navigation::at(ui, &modulate_key(slot, axis.target()), |ui| {
-        control::selector(
+        for r in on {
+            route_row(ui, tokens, p, slot, r, axis, setter, entries);
+        }
+    });
+}
+
+/// Tucked bare `+` trigger on a knob leaf's `rect`.
+fn trigger_on_knob(
+    ui: &mut Ui,
+    tokens: &Tokens,
+    knob_rect: egui::Rect,
+    p: &SlotParams,
+    slot: usize,
+    axis: Axis,
+    setter: &ParamSetter<'_>,
+) {
+    let model = p.model_id();
+    let rect = control::knob_mod_rect(ui, knob_rect, Size::Standard);
+    let active = routes_on(p, axis.target()).len();
+    let offered = offered_on(p, axis, model);
+    let labels: Vec<&str> = offered.iter().map(|s| s.name()).collect();
+    let target_name = axis.name(model);
+    let reason = offered.is_empty().then(|| {
+        if free_route(p, axis.target()).is_none() {
+            "All four routes on this slot are in use. Remove one to add another here.".to_owned()
+        } else {
+            format!("Every source that can move {target_name} already does.")
+        }
+    });
+    let chosen = if offered.is_empty() {
+        control::mod_trigger_in(
             ui,
             tokens,
-            &name,
+            rect,
+            target_name,
             &labels,
-            &mut chosen,
-            None,
-            Some(0),
-            &description,
+            active,
+            reason.as_deref(),
         )
-    });
-    if changed && chosen > 0 {
-        add_route(p, axis.target(), offered[chosen - 1], setter);
+    } else {
+        mxm_ui::navigation::at(ui, &modulate_key(slot, axis.target()), |ui| {
+            control::mod_trigger_in(
+                ui,
+                tokens,
+                rect,
+                target_name,
+                &labels,
+                active,
+                reason.as_deref(),
+            )
+        })
+    };
+    if let Some(index) = chosen {
+        add_route(p, axis.target(), offered[index], setter);
     }
 }
 
@@ -2217,7 +2277,7 @@ mod tests {
         // Each slot's name box and waveform: not parameters, but in the cursor's reach.
         ids.extend(SLOT_NAME_KEYS.iter().map(|key| (*key).to_owned()));
         ids.extend(SLOT_WAVE_KEYS.iter().map(|key| (*key).to_owned()));
-        // Each `‹ modulate ›` that offers a source: not a parameter either.
+        // Each `+` trigger that offers a source: not a parameter either.
         for (slot, p) in params.slots.iter().enumerate() {
             let model = p.model_id();
             let axes = (1..=CONTROLS)
@@ -2232,9 +2292,9 @@ mod tests {
         ids
     }
 
-    /// **A route is added from the keyboard**: the cursor on a knob's `‹ modulate ›`, MENU opens its
-    /// list, ↓ and Enter pick its first source, and the free route is written in one bracketed
-    /// gesture, as a click on the row would write it.
+    /// **A route is added from the keyboard**: the cursor on a knob's tucked `+`, MENU or Enter
+    /// opens its list with the first source focused, and Enter picks it, writing the free route in
+    /// one bracketed gesture, as a click on the trigger would write it.
     #[test]
     fn a_route_is_added_from_the_keyboard() {
         use egui_kittest::kittest::Queryable;
@@ -2261,15 +2321,13 @@ mod tests {
         harness
             .get(
                 egui_kittest::kittest::By::new()
-                    .label("Level: modulate")
-                    .role(egui::accesskit::Role::ComboBox),
+                    .label("Add modulation to Level")
+                    .role(egui::accesskit::Role::Button),
             )
             .focus();
         harness.run_steps(2);
         harness.key_press(keyboard_checks::key_of(keyboard_checks::MENU));
         harness.run_steps(3);
-        harness.key_press(egui::Key::ArrowDown);
-        harness.run_steps(2);
         harness.key_press(egui::Key::Enter);
         harness.run_steps(3);
         let route = params.slots[0].routes.all()[0];
